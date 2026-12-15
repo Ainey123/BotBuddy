@@ -1,0 +1,134 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-primary: #f4f7fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef3f8;
+  --border-subtle: #dce4ee;
+  --text-primary: #0b1324;
+  --text-secondary: #475569;
+  --accent-primary: #0f766e;
+  --accent-hover: #0d9488;
+}
+
+.dark {
+  --bg-primary: #070b12;
+  --bg-surface: #0d1422;
+  --bg-elevated: #141f33;
+  --border-subtle: #1f2e47;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --accent-primary: #14b8a6;
+  --accent-hover: #2dd4bf;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  max-width: 100vw;
+  overflow-x: hidden;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Crisp custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}
+
+/* Markdown formatting inside AI chat bubbles */
+.botbuddy-markdown p {
+  margin: 0.45rem 0;
+  line-height: 1.65;
+}
+
+.botbuddy-markdown p:first-child {
+  margin-top: 0;
+}
+
+.botbuddy-markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.botbuddy-markdown ul,
+.botbuddy-markdown ol {
+  margin: 0.5rem 0;
+  padding-left: 1.35rem;
+}
+
+.botbuddy-markdown ul {
+  list-style-type: disc;
+}
+
+.botbuddy-markdown ol {
+  list-style-type: decimal;
+}
+
+.botbuddy-markdown li {
+  margin: 0.25rem 0;
+  line-height: 1.6;
+}
+
+.botbuddy-markdown h1,
+.botbuddy-markdown h2,
+.botbuddy-markdown h3,
+.botbuddy-markdown h4 {
+  font-weight: 700;
+  margin-top: 0.85rem;
+  margin-bottom: 0.35rem;
+}
+
+.botbuddy-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.85rem;
+  display: block;
+  overflow-x: auto;
+}
+
+.botbuddy-markdown th,
+.botbuddy-markdown td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}
+
+.botbuddy-markdown th {
+  background: var(--bg-elevated);
+  font-weight: 600;
+}
+
+.botbuddy-markdown code {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 0.85em;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.3rem;
+  background: rgba(20, 184, 166, 0.14);
+}
+
+.botbuddy-markdown strong {
+  font-weight: 600;
+}

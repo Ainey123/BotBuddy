@@ -1,0 +1,25 @@
+{
+  "name": "BotBuddy — Multi-Bank AI Document Assistant",
+  "short_name": "BotBuddy",
+  "description": "Enterprise Multi-Bank AI Document Assistant with isolated bank knowledge bases, PDF OCR/Vision understanding, exact page citations, and English + Roman Urdu support.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#0f766e",
+  "orientation": "portrait-primary",
+  "categories": ["business", "finance", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

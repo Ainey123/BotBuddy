@@ -1,0 +1,45 @@
+{
+  "name": "botbuddy",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "postinstall": "node -e \"const fs=require('fs');if(fs.existsSync('node_modules/pdfjs-dist/build/pdf.worker.min.mjs')){fs.mkdirSync('public',{recursive:true});fs.copyFileSync('node_modules/pdfjs-dist/build/pdf.worker.min.mjs','public/pdf.worker.min.mjs');}\"",
+    "db:inspect": "tsx scripts/inspect-db.ts",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "db:reindex": "tsx scripts/reindex-embeddings.ts",
+    "test:rag": "tsx scripts/e2e-test.ts"
+  },
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "@vercel/blob": "^2.9.0",
+    "bcryptjs": "^3.0.2",
+    "dotenv": "^16.4.7",
+    "jose": "^6.0.10",
+    "lucide-react": "^0.511.0",
+    "next": "^16.1.0",
+    "pdfjs-dist": "^5.3.31",
+    "pg": "^8.16.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/bcryptjs": "^2.4.6",
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "eslint": "^9.26.0",
+    "eslint-config-next": "^16.1.0",
+    "tailwindcss": "^4.1.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}
