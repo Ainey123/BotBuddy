@@ -155,11 +155,23 @@ export async function DELETE(
   const { id } = await context.params;
 
   try {
-    const blobsRes = await query<{ storage_key: string | null }>(
-      `SELECT storage_key FROM botbuddy_documents
-       WHERE bank_id = $1 AND user_id = $2 AND storage_key IS NOT NULL`,
-      [id, auth.user.id]
-    );
+    const [blobsRes, pageImgsRes] = await Promise.all([
+      query<{ storage_key: string | null }>(
+        `SELECT storage_key FROM botbuddy_documents
+         WHERE bank_id = $1 AND user_id = $2 AND storage_key IS NOT NULL`,
+        [id, auth.user.id]
+      ),
+      query<{
+        thumbnail_storage_key: string | null;
+        preview_storage_key: string | null;
+      }>(
+        `SELECT thumbnail_storage_key, preview_storage_key
+         FROM botbuddy_document_pages
+         WHERE bank_id = $1 AND user_id = $2
+           AND (thumbnail_storage_key IS NOT NULL OR preview_storage_key IS NOT NULL)`,
+        [id, auth.user.id]
+      ),
+    ]);
 
     const delRes = await query<{ id: string }>(
       `DELETE FROM botbuddy_banks
@@ -172,11 +184,18 @@ export async function DELETE(
       return NextResponse.json({ error: "Bank not found." }, { status: 404 });
     }
 
-    const keys = blobsRes.rows
-      .map((r) => r.storage_key)
-      .filter((k): k is string => Boolean(k && k.startsWith("http")));
+    const keys: string[] = [];
+    for (const r of blobsRes.rows) {
+      if (r.storage_key?.startsWith("http")) keys.push(r.storage_key);
+    }
+    for (const r of pageImgsRes.rows) {
+      if (r.thumbnail_storage_key?.startsWith("http")) keys.push(r.thumbnail_storage_key);
+      if (r.preview_storage_key?.startsWith("http")) keys.push(r.preview_storage_key);
+    }
     if (keys.length > 0 && process.env.BLOB_READ_WRITE_TOKEN) {
-      await del(keys).catch(() => {});
+      for (let i = 0; i < keys.length; i += 100) {
+        await del(keys.slice(i, i + 100)).catch(() => {});
+      }
     }
 
     return NextResponse.json({ deleted: true, id });

@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getSessionUser, requireAuth } from "@/lib/auth";
+import {
+  getSessionUser,
+  invalidateDefaultWorkspaceCache,
+  requireAuth,
+} from "@/lib/auth";
 import { query } from "@/lib/db";
 
 const updateProfileSchema = z.object({
@@ -62,6 +66,7 @@ export async function PATCH(req: NextRequest) {
     );
 
     const row = res.rows[0];
+    invalidateDefaultWorkspaceCache();
     return NextResponse.json({
       user: {
         id: row.id,

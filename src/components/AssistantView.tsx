@@ -9,10 +9,12 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Eye,
   FileText,
   FileUp,
   GitCompare,
+  Image as ImageIcon,
   Loader2,
   Paperclip,
   Plus,
@@ -22,7 +24,10 @@ import {
   Sparkles,
   Trash2,
   User,
+  Zap,
+  ZoomIn,
 } from "lucide-react";
+import { PageImageLightbox } from "@/components/PageImageLightbox";
 import { UI_COPY } from "@/lib/i18n";
 import { getPdfJs, renderPdfPageToDataUrl } from "@/lib/pdf-client";
 import { uploadAndIndexPdf, type PdfUploadProgress } from "@/lib/upload-pdf-client";
@@ -49,6 +54,7 @@ interface AssistantViewProps {
   messages: MessageRecord[];
   onMessagesChange: (msgs: MessageRecord[]) => void;
   onConversationChange: (conv: ConversationRecord | null) => void;
+  onConversationActivity?: (conv: ConversationRecord) => void;
   onRefreshWorkspace: () => Promise<void>;
   onOpenViewer: (doc: {
     id: string;
@@ -70,6 +76,7 @@ export function AssistantView({
   messages,
   onMessagesChange,
   onConversationChange,
+  onConversationActivity,
   onRefreshWorkspace,
   onOpenViewer,
 }: AssistantViewProps) {
@@ -93,6 +100,8 @@ export function AssistantView({
   const [inspectingCitationKey, setInspectingCitationKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [lightboxCitation, setLightboxCitation] = useState<Citation | null>(null);
+  const [expandedGalleryMsgIds, setExpandedGalleryMsgIds] = useState<Record<string, boolean>>({});
 
   // Direct inline PDF upload inside chatbot
   const [uploadingPdf, setUploadingPdf] = useState(false);
@@ -174,8 +183,9 @@ export function AssistantView({
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? `temp-${crypto.randomUUID()}`
         : `temp-${messages.length + 1}`;
+    const streamingAssistantId = `stream-${tempId}`;
 
-    const optimisticMessages = options?.regenerate
+    const baseMessages = options?.regenerate
       ? messages.filter((_, idx) => idx < messages.length - 1 || messages[idx].role !== "assistant")
       : [
           ...messages,
@@ -191,13 +201,16 @@ export function AssistantView({
           },
         ];
 
-    onMessagesChange(optimisticMessages);
+    onMessagesChange(baseMessages);
     if (!options?.regenerate) setInput("");
 
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
         body: JSON.stringify({
           conversationId: activeConversation?.id || null,
           bankId: currentBankId,
@@ -212,38 +225,143 @@ export function AssistantView({
           language,
           question: trimmed,
           regenerate: Boolean(options?.regenerate),
+          stream: true,
           liveVisionImages: options?.liveVisionImages,
         }),
       });
 
-      const data = await res.json();
+      const contentType = res.headers.get("content-type") || "";
       if (!res.ok) {
-        setError(data.error || "Failed to generate answer.");
+        const errJson = await res.json().catch(() => ({}));
+        setError(errJson.error || "Failed to generate answer.");
         onMessagesChange(messages);
         return;
       }
 
-      if (!activeConversation && data.conversationId) {
-        onConversationChange({
-          id: data.conversationId,
-          userId: "",
-          bankId: currentBankId,
-          bankName: currentBank?.name || null,
-          compareBankId: mode === "compare_banks" ? effectiveCompareBankId : null,
-          documentId: effectiveDocId || null,
-          compareDocumentId: effectiveCompareDocId || null,
-          mode,
-          title: trimmed.slice(0, 72),
-          language,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        });
-      }
+      if (contentType.includes("text/event-stream") && res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let streamedText = "";
+        let streamedCitations: Citation[] = [];
+        let resolvedConvId = activeConversation?.id || "";
+        let finalMessage: MessageRecord | null = null;
+        let isCached = false;
 
-      onMessagesChange([...optimisticMessages, data.message]);
-      await onRefreshWorkspace();
-    } catch {
-      setError("Network error while contacting AI Assistant.");
+        const syncStreamMessage = () => {
+          const draft: MessageRecord = {
+            id: finalMessage?.id || streamingAssistantId,
+            conversationId: resolvedConvId || "pending",
+            role: "assistant",
+            content: streamedText,
+            language,
+            citations: streamedCitations,
+            metadata: { cached: isCached, streaming: !finalMessage },
+            createdAt: finalMessage?.createdAt || new Date().toISOString(),
+          };
+          onMessagesChange([...baseMessages, draft]);
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+
+          for (const frame of frames) {
+            const dataLine = frame
+              .split("\n")
+              .find((l) => l.startsWith("data: "))
+              ?.slice(6);
+            if (!dataLine) continue;
+
+            const evt = JSON.parse(dataLine) as {
+              type: "meta" | "delta" | "done" | "error";
+              conversationId?: string;
+              citations?: Citation[];
+              delta?: string;
+              cached?: boolean;
+              message?: MessageRecord;
+              error?: string;
+            };
+
+            if (evt.type === "error") {
+              throw new Error(evt.error || "Failed to generate answer.");
+            }
+            if (evt.type === "meta") {
+              if (evt.conversationId) resolvedConvId = evt.conversationId;
+              if (Array.isArray(evt.citations)) streamedCitations = evt.citations;
+              isCached = Boolean(evt.cached);
+              syncStreamMessage();
+            } else if (evt.type === "delta" && evt.delta) {
+              streamedText += evt.delta;
+              syncStreamMessage();
+            } else if (evt.type === "done" && evt.message) {
+              finalMessage = evt.message;
+              streamedText = evt.message.content;
+              streamedCitations = evt.message.citations || streamedCitations;
+              isCached = Boolean(evt.cached);
+              onMessagesChange([...baseMessages, evt.message]);
+            }
+          }
+        }
+
+        if (resolvedConvId) {
+          const updatedConv: ConversationRecord = activeConversation
+            ? {
+                ...activeConversation,
+                updatedAt: new Date().toISOString(),
+                messageCount: baseMessages.length + 1,
+              }
+            : {
+                id: resolvedConvId,
+                userId,
+                bankId: currentBankId,
+                bankName: currentBank?.name || null,
+                compareBankId:
+                  mode === "compare_banks" ? effectiveCompareBankId : null,
+                documentId: effectiveDocId || null,
+                compareDocumentId: effectiveCompareDocId || null,
+                mode,
+                title: trimmed.slice(0, 72),
+                language,
+                messageCount: baseMessages.length + 1,
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              };
+          if (!activeConversation) onConversationChange(updatedConv);
+          onConversationActivity?.(updatedConv);
+        }
+      } else {
+        const data = await res.json();
+        if (!activeConversation && data.conversationId) {
+          const createdConv: ConversationRecord = {
+            id: data.conversationId,
+            userId,
+            bankId: currentBankId,
+            bankName: currentBank?.name || null,
+            compareBankId: mode === "compare_banks" ? effectiveCompareBankId : null,
+            documentId: effectiveDocId || null,
+            compareDocumentId: effectiveCompareDocId || null,
+            mode,
+            title: trimmed.slice(0, 72),
+            language,
+            messageCount: baseMessages.length + 1,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          onConversationChange(createdConv);
+          onConversationActivity?.(createdConv);
+        }
+        onMessagesChange([...baseMessages, data.message]);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Network error while contacting AI Assistant."
+      );
       onMessagesChange(messages);
     } finally {
       setSending(false);
@@ -690,9 +808,16 @@ export function AssistantView({
                     <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
                   ) : (
                     <div className="botbuddy-markdown text-sm">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {msg.content}
-                      </ReactMarkdown>
+                      {msg.content ? (
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                          {msg.content}
+                        </ReactMarkdown>
+                      ) : (
+                        <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-500" />
+                          <span>{t.thinking}</span>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -703,12 +828,18 @@ export function AssistantView({
                     isUser ? "justify-end" : "justify-between"
                   }`}
                 >
-                  <span>
+                  <span className="inline-flex items-center gap-1.5">
                     {new Date(msg.createdAt).toLocaleTimeString([], {
                       hour: "2-digit",
                       minute: "2-digit",
                     })}
                     {!isUser && msg.language === "ur" ? " · Roman Urdu" : ""}
+                    {!isUser && Boolean(msg.metadata?.cached) && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-semibold text-[10px]">
+                        <Zap className="h-2.5 w-2.5" />
+                        Cached
+                      </span>
+                    )}
                   </span>
 
                   {!isUser && (
@@ -744,84 +875,227 @@ export function AssistantView({
                   )}
                 </div>
 
-                {/* Clickable Verified Source Citations */}
-                {!isUser && msg.citations && msg.citations.length > 0 && (
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)] flex items-center gap-1.5">
-                      <FileText className="h-3.5 w-3.5 text-teal-500" />
-                      {t.sources} ({msg.citations.length})
-                    </div>
+                {/* Clickable Verified Source Citations + Real PDF Page Preview Images */}
+                {!isUser && msg.citations && msg.citations.length > 0 && (() => {
+                  const visualCitations = msg.citations.filter((c) => Boolean(c.thumbnailUrl));
+                  const isExpanded = Boolean(expandedGalleryMsgIds[msg.id]);
+                  const displayedVisuals = isExpanded
+                    ? visualCitations
+                    : visualCitations.slice(0, 4);
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {msg.citations.slice(0, 6).map((c) => {
-                        const citKey = `${c.documentId}:${c.pageNumber}`;
-                        const isInspecting = inspectingCitationKey === citKey;
+                  return (
+                    <div className="space-y-2.5 w-full">
+                      {/* Source Citations Bar */}
+                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
+                        <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)] flex items-center gap-1.5">
+                          <FileText className="h-3.5 w-3.5 text-teal-500" />
+                          {t.sources} ({msg.citations.length})
+                        </div>
 
-                        return (
-                          <div
-                            key={citKey}
-                            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-2.5 flex flex-col justify-between gap-2 hover:border-teal-500/50 transition"
-                          >
-                            <div>
-                              <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                                <span className="font-bold text-teal-600 dark:text-teal-300 truncate">
-                                  {c.bankName}
-                                </span>
-                                <span className="font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
-                                  PDF p.{c.pageNumber}
-                                  {c.pageLabel ? ` (${c.pageLabel})` : ""}
-                                </span>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {msg.citations.slice(0, 6).map((c) => {
+                            const citKey = `${c.documentId}:${c.pageNumber}`;
+                            const isInspecting = inspectingCitationKey === citKey;
+
+                            return (
+                              <div
+                                key={citKey}
+                                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 p-2.5 flex flex-col justify-between gap-2 hover:border-teal-500/50 transition"
+                              >
+                                <div>
+                                  <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                                    <span className="font-bold text-teal-600 dark:text-teal-300 truncate">
+                                      {c.bankName}
+                                    </span>
+                                    <span className="font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                                      PDF p.{c.pageNumber}
+                                      {c.pageLabel ? ` (${c.pageLabel})` : ""}
+                                    </span>
+                                  </div>
+                                  <div className="text-xs font-semibold truncate mt-1">
+                                    {c.documentTitle}
+                                  </div>
+                                  <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                                    {c.edition}
+                                    {c.sectionTitle ? ` · ${c.sectionTitle}` : ""}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenViewer({
+                                        id: c.documentId,
+                                        title: c.documentTitle,
+                                        bankName: c.bankName,
+                                        page: c.pageNumber,
+                                      })
+                                    }
+                                    className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <FileText className="h-3 w-3" />
+                                    {t.openPage} {c.pageNumber}
+                                  </button>
+
+                                  {c.thumbnailUrl && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setLightboxCitation(c)}
+                                      className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-teal-500/50 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <ZoomIn className="h-3 w-3 text-teal-500" />
+                                      Zoom / Crop
+                                    </button>
+                                  )}
+
+                                  {c.hasVisualContent && relatedQuestion && (
+                                    <button
+                                      type="button"
+                                      disabled={isInspecting || sending}
+                                      onClick={() =>
+                                        handleInspectCitationVisually(c, relatedQuestion)
+                                      }
+                                      className="px-2 py-1 rounded-lg border border-teal-500/40 bg-teal-500/10 hover:bg-teal-500/20 text-teal-700 dark:text-teal-300 text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {isInspecting ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <Eye className="h-3 w-3" />
+                                      )}
+                                      {t.inspectVisual}
+                                    </button>
+                                  )}
+                                </div>
                               </div>
-                              <div className="text-xs font-semibold truncate mt-1">
-                                {c.documentTitle}
-                              </div>
-                              <div className="text-[11px] text-[var(--text-secondary)] truncate">
-                                {c.edition}
-                                {c.sectionTitle ? ` · ${c.sectionTitle}` : ""}
-                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Actual PDF Page Preview Images Gallery */}
+                      {visualCitations.length > 0 && (
+                        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)] flex items-center gap-1.5">
+                              <ImageIcon className="h-3.5 w-3.5 text-teal-500" />
+                              {language === "ur"
+                                ? `Original PDF Page Previews (${visualCitations.length})`
+                                : `Referenced PDF Page Images (${visualCitations.length})`}
                             </div>
-
-                            <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                            {visualCitations.length > 4 && (
                               <button
                                 type="button"
                                 onClick={() =>
-                                  onOpenViewer({
-                                    id: c.documentId,
-                                    title: c.documentTitle,
-                                    bankName: c.bankName,
-                                    page: c.pageNumber,
-                                  })
+                                  setExpandedGalleryMsgIds((prev) => ({
+                                    ...prev,
+                                    [msg.id]: !prev[msg.id],
+                                  }))
                                 }
-                                className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                className="text-[11px] font-semibold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
                               >
-                                <FileText className="h-3 w-3" />
-                                {t.openPage} {c.pageNumber}
+                                {isExpanded
+                                  ? "Show fewer"
+                                  : `Show all ${visualCitations.length} pages`}
                               </button>
-
-                              {c.hasVisualContent && relatedQuestion && (
-                                <button
-                                  type="button"
-                                  disabled={isInspecting || sending}
-                                  onClick={() =>
-                                    handleInspectCitationVisually(c, relatedQuestion)
-                                  }
-                                  className="px-2 py-1 rounded-lg border border-teal-500/40 bg-teal-500/10 hover:bg-teal-500/20 text-teal-700 dark:text-teal-300 text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
-                                >
-                                  {isInspecting ? (
-                                    <Loader2 className="h-3 w-3 animate-spin" />
-                                  ) : (
-                                    <Eye className="h-3 w-3" />
-                                  )}
-                                  {t.inspectVisual}
-                                </button>
-                              )}
-                            </div>
+                            )}
                           </div>
-                        );
-                      })}
+
+                          <div
+                            className={`grid gap-3 ${
+                              displayedVisuals.length === 1
+                                ? "grid-cols-1 max-w-md"
+                                : "grid-cols-1 sm:grid-cols-2"
+                            }`}
+                          >
+                            {displayedVisuals.map((c) => {
+                              const imgKey = `img:${c.documentId}:${c.pageNumber}`;
+                              const fullImgUrl =
+                                c.previewUrl ||
+                                `/api/documents/${c.documentId}/pages/${c.pageNumber}/image?variant=full`;
+
+                              return (
+                                <div
+                                  key={imgKey}
+                                  className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 overflow-hidden flex flex-col hover:border-teal-500/60 transition shadow-sm"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => setLightboxCitation(c)}
+                                    className="relative w-full bg-white overflow-hidden aspect-[4/3] flex items-center justify-center cursor-zoom-in"
+                                    title={`Zoom PDF Page ${c.pageNumber}`}
+                                  >
+                                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                                    <img
+                                      src={c.thumbnailUrl!}
+                                      alt={`${c.bankName} — ${c.documentTitle} PDF Page ${c.pageNumber}`}
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-full object-contain group-hover:scale-[1.02] transition-transform duration-200"
+                                    />
+                                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-slate-900/80 text-white text-[10px] font-mono font-semibold backdrop-blur-xs">
+                                      PDF Page {c.pageNumber}
+                                      {c.pageLabel ? ` · ${c.pageLabel}` : ""}
+                                    </span>
+                                    <span className="absolute bottom-2 right-2 px-2 py-1 rounded-lg bg-slate-900/80 text-white text-[10px] font-semibold inline-flex items-center gap-1 opacity-90 group-hover:opacity-100 transition">
+                                      <ZoomIn className="h-3 w-3 text-teal-400" />
+                                      Zoom & Crop
+                                    </span>
+                                  </button>
+
+                                  <div className="p-2.5 flex flex-col gap-1.5">
+                                    <div className="text-[11px] font-semibold truncate">
+                                      {c.bankName} · {c.documentTitle}
+                                    </div>
+                                    {c.sectionTitle && (
+                                      <div className="text-[10px] text-[var(--text-secondary)] truncate">
+                                        {c.sectionTitle}
+                                      </div>
+                                    )}
+                                    <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => setLightboxCitation(c)}
+                                        className="px-2 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <ZoomIn className="h-3 w-3" />
+                                        Zoom HD
+                                      </button>
+                                      <a
+                                        href={fullImgUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-teal-500/50 text-[10px] font-semibold inline-flex items-center gap-1"
+                                      >
+                                        <ExternalLink className="h-3 w-3" />
+                                        Full Page
+                                      </a>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onOpenViewer({
+                                            id: c.documentId,
+                                            title: c.documentTitle,
+                                            bankName: c.bankName,
+                                            page: c.pageNumber,
+                                          })
+                                        }
+                                        className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-teal-500/50 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                      >
+                                        <FileText className="h-3 w-3 text-teal-500" />
+                                        Original PDF
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {isUser && (
@@ -833,17 +1107,18 @@ export function AssistantView({
           );
         })}
 
-        {sending && (
-          <div className="flex items-start gap-3">
-            <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-700 flex items-center justify-center text-white shrink-0">
-              <Bot className="h-4 w-4" />
+        {sending &&
+          !messages.some((m) => m.role === "assistant" && m.metadata?.streaming) && (
+            <div className="flex items-start gap-3">
+              <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-700 flex items-center justify-center text-white shrink-0">
+                <Bot className="h-4 w-4" />
+              </div>
+              <div className="rounded-2xl rounded-tl-sm bg-[var(--bg-elevated)] border border-[var(--border-subtle)] px-4 py-3 text-xs text-[var(--text-secondary)] flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin text-teal-500" />
+                <span>{t.thinking}</span>
+              </div>
             </div>
-            <div className="rounded-2xl rounded-tl-sm bg-[var(--bg-elevated)] border border-[var(--border-subtle)] px-4 py-3 text-xs text-[var(--text-secondary)] flex items-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin text-teal-500" />
-              <span>{t.thinking}</span>
-            </div>
-          </div>
-        )}
+          )}
 
         <div ref={endRef} />
       </div>
@@ -911,13 +1186,13 @@ export function AssistantView({
                 sendQuestion(input);
               }
             }}
-            disabled={!currentBankId || sending || uploadingPdf}
+            disabled={!currentBankId || sending}
             placeholder={t.inputPlaceholder}
             className="flex-1 resize-none max-h-36 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
           />
           <button
             type="submit"
-            disabled={!input.trim() || !currentBankId || sending || uploadingPdf}
+            disabled={!input.trim() || !currentBankId || sending}
             className="h-10 sm:h-11 px-4 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center gap-1.5 shadow-md cursor-pointer transition shrink-0"
           >
             {sending ? (
@@ -929,6 +1204,22 @@ export function AssistantView({
           </button>
         </form>
       </div>
+
+      {/* High-Resolution PDF Page Lightbox with Zoom & Region Crops */}
+      {lightboxCitation && (
+        <PageImageLightbox
+          citation={lightboxCitation}
+          onClose={() => setLightboxCitation(null)}
+          onOpenOriginalPdf={() =>
+            onOpenViewer({
+              id: lightboxCitation.documentId,
+              title: lightboxCitation.documentTitle,
+              bankName: lightboxCitation.bankName,
+              page: lightboxCitation.pageNumber,
+            })
+          }
+        />
+      )}
     </div>
   );
 }

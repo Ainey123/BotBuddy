@@ -57,6 +57,15 @@ export interface DocumentRecord {
   updatedAt: string;
 }
 
+export interface VisualRegion {
+  label: string;
+  /** Percentage coordinates (0-100) relative to full page image */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface Citation {
   documentId: string;
   documentTitle: string;
@@ -70,6 +79,11 @@ export interface Citation {
   hasVisualContent: boolean;
   excerpt: string;
   score: number;
+  thumbnailUrl?: string | null;
+  previewUrl?: string | null;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
+  visualRegions?: VisualRegion[];
 }
 
 export interface ConversationRecord {

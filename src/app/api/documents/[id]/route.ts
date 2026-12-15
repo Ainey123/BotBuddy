@@ -181,6 +181,17 @@ export async function DELETE(
   const { id } = await context.params;
 
   try {
+    const pageImgsRes = await query<{
+      thumbnail_storage_key: string | null;
+      preview_storage_key: string | null;
+    }>(
+      `SELECT thumbnail_storage_key, preview_storage_key
+       FROM botbuddy_document_pages
+       WHERE document_id = $1 AND user_id = $2
+         AND (thumbnail_storage_key IS NOT NULL OR preview_storage_key IS NOT NULL)`,
+      [id, auth.user.id]
+    );
+
     const res = await query<{ id: string; storage_key: string | null }>(
       `DELETE FROM botbuddy_documents
        WHERE id = $1 AND user_id = $2
@@ -192,9 +203,21 @@ export async function DELETE(
       return NextResponse.json({ error: "Document not found." }, { status: 404 });
     }
 
+    const keysToDelete: string[] = [];
     const storageKey = res.rows[0].storage_key;
-    if (storageKey && storageKey.startsWith("http") && process.env.BLOB_READ_WRITE_TOKEN) {
-      await del(storageKey).catch(() => {});
+    if (storageKey && storageKey.startsWith("http")) keysToDelete.push(storageKey);
+    for (const row of pageImgsRes.rows) {
+      if (row.thumbnail_storage_key?.startsWith("http")) {
+        keysToDelete.push(row.thumbnail_storage_key);
+      }
+      if (row.preview_storage_key?.startsWith("http")) {
+        keysToDelete.push(row.preview_storage_key);
+      }
+    }
+    if (keysToDelete.length > 0 && process.env.BLOB_READ_WRITE_TOKEN) {
+      for (let i = 0; i < keysToDelete.length; i += 100) {
+        await del(keysToDelete.slice(i, i + 100)).catch(() => {});
+      }
     }
 
     return NextResponse.json({ deleted: true, id });

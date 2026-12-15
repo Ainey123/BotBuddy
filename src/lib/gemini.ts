@@ -346,14 +346,7 @@ export interface RagGenerationInput {
   }>;
 }
 
-export async function generateGroundedAnswer(
-  input: RagGenerationInput
-): Promise<{
-  answer: string;
-  model: string;
-  usage?: { promptTokens: number; completionTokens: number };
-}> {
-  const ai = getGeminiClient();
+function buildRagPromptPayload(input: RagGenerationInput) {
   const useVisionModel = Boolean(
     input.liveVisionImages && input.liveVisionImages.length > 0
   );
@@ -421,7 +414,7 @@ MANDATORY GROUNDING & CITATION RULES (NON-NEGOTIABLE):
           })
           .join("\n\n")}\n</BANK_DOCUMENT_EVIDENCE>`;
 
-  const historyContents = input.history.slice(-8).map((m) => ({
+  const historyContents = input.history.slice(-6).map((m) => ({
     role: m.role === "assistant" ? ("model" as const) : ("user" as const),
     parts: [{ text: m.content }],
   }));
@@ -446,16 +439,33 @@ MANDATORY GROUNDING & CITATION RULES (NON-NEGOTIABLE):
     }
   }
 
+  return {
+    model,
+    systemInstruction,
+    contents: [
+      ...historyContents,
+      {
+        role: "user" as const,
+        parts: currentParts,
+      },
+    ],
+  };
+}
+
+export async function generateGroundedAnswer(
+  input: RagGenerationInput
+): Promise<{
+  answer: string;
+  model: string;
+  usage?: { promptTokens: number; completionTokens: number };
+}> {
+  const ai = getGeminiClient();
+  const { model, systemInstruction, contents } = buildRagPromptPayload(input);
+
   const response = await withFreeTierRetry("chat response generation", () =>
     ai.models.generateContent({
       model,
-      contents: [
-        ...historyContents,
-        {
-          role: "user",
-          parts: currentParts,
-        },
-      ],
+      contents,
       config: {
         systemInstruction,
         temperature: 0.15,
@@ -479,5 +489,65 @@ MANDATORY GROUNDING & CITATION RULES (NON-NEGOTIABLE):
           completionTokens: response.usageMetadata.candidatesTokenCount || 0,
         }
       : undefined,
+  };
+}
+
+/**
+ * Streams Gemini Free Tier RAG responses token-by-token so users see words
+ * appearing immediately instead of waiting for full response completion.
+ */
+export async function streamGroundedAnswer(
+  input: RagGenerationInput,
+  onDelta: (chunk: string) => void
+): Promise<{
+  answer: string;
+  model: string;
+  usage?: { promptTokens: number; completionTokens: number };
+}> {
+  const ai = getGeminiClient();
+  const { model, systemInstruction, contents } = buildRagPromptPayload(input);
+
+  const stream = await withFreeTierRetry("streaming chat generation", () =>
+    ai.models.generateContentStream({
+      model,
+      contents,
+      config: {
+        systemInstruction,
+        temperature: 0.15,
+        maxOutputTokens: 2048,
+      },
+    })
+  );
+
+  let fullText = "";
+  let promptTokens = 0;
+  let completionTokens = 0;
+
+  for await (const chunk of stream) {
+    const piece = chunk.text || "";
+    if (piece) {
+      fullText += piece;
+      onDelta(piece);
+    }
+    if (chunk.usageMetadata) {
+      promptTokens = chunk.usageMetadata.promptTokenCount || promptTokens;
+      completionTokens =
+        chunk.usageMetadata.candidatesTokenCount || completionTokens;
+    }
+  }
+
+  const answer =
+    fullText.trim() ||
+    (input.language === "ur"
+      ? "Maaf kijiye, uploaded documents se jawab generate nahi ho saka."
+      : "I could not generate an answer from the uploaded documents.");
+
+  return {
+    answer,
+    model,
+    usage:
+      promptTokens > 0 || completionTokens > 0
+        ? { promptTokens, completionTokens }
+        : undefined,
   };
 }

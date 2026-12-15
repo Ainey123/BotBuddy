@@ -1,8 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
+import {
+  buildRagCacheKey,
+  getBankScopeVersion,
+  getCachedRagAnswer,
+  setCachedRagAnswer,
+} from "@/lib/cache";
 import { query } from "@/lib/db";
-import { GeminiRateLimitError, generateGroundedAnswer } from "@/lib/gemini";
+import {
+  GeminiRateLimitError,
+  generateGroundedAnswer,
+  streamGroundedAnswer,
+} from "@/lib/gemini";
 import { retrieveEvidenceForChat } from "@/lib/rag";
 import { checkRateLimit } from "@/lib/rate-limit";
 import type { Citation } from "@/types/botbuddy";
@@ -21,6 +31,7 @@ const chatSchema = z.object({
   language: z.enum(["en", "ur"]).default("en"),
   question: z.string().trim().min(1).max(4000),
   regenerate: z.boolean().optional().default(false),
+  stream: z.boolean().optional().default(false),
   liveVisionImages: z
     .array(
       z.object({
@@ -35,11 +46,15 @@ const chatSchema = z.object({
     .optional(),
 });
 
+function formatSseEvent(payload: unknown): Uint8Array {
+  return new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
 export async function POST(req: NextRequest) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
 
-  const rl = checkRateLimit(`chat:${auth.user.id}`, 60, 10 * 60_000);
+  const rl = checkRateLimit(`chat:${auth.user.id}`, 80, 10 * 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Rate limit exceeded. Please wait a moment before sending another question." },
@@ -58,18 +73,10 @@ export async function POST(req: NextRequest) {
     }
 
     const data = parsed.data;
+    const wantsStream =
+      data.stream ||
+      (req.headers.get("accept") || "").includes("text/event-stream");
 
-    // Validate ownership of primary bank
-    const bankRes = await query<{ id: string; name: string }>(
-      "SELECT id, name FROM botbuddy_banks WHERE id = $1 AND user_id = $2",
-      [data.bankId, auth.user.id]
-    );
-    if (bankRes.rows.length === 0) {
-      return NextResponse.json({ error: "Selected bank not found." }, { status: 404 });
-    }
-    const primaryBank = bankRes.rows[0];
-
-    let compareBankName: string | null = null;
     if (data.mode === "compare_banks") {
       if (!data.compareBankId || data.compareBankId === data.bankId) {
         return NextResponse.json(
@@ -77,28 +84,73 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      const cbRes = await query<{ id: string; name: string }>(
-        "SELECT id, name FROM botbuddy_banks WHERE id = $1 AND user_id = $2",
-        [data.compareBankId, auth.user.id]
-      );
-      if (cbRes.rows.length === 0) {
+    }
+
+    const bankIdsToScope =
+      data.mode === "compare_banks" && data.compareBankId
+        ? [data.bankId, data.compareBankId]
+        : [data.bankId];
+
+    // Execute Bank validation + Scope version + Optional Conversation/History lookup ALL IN PARALLEL!
+    const [banksRes, scopeVersion, existingConvAndHist] = await Promise.all([
+      query<{ id: string; name: string }>(
+        `SELECT id, name FROM botbuddy_banks
+         WHERE id = ANY($1::uuid[]) AND user_id = $2`,
+        [bankIdsToScope, auth.user.id]
+      ),
+      getBankScopeVersion(auth.user.id, bankIdsToScope),
+      data.conversationId
+        ? Promise.all([
+            query<{ id: string }>(
+              "SELECT id FROM botbuddy_conversations WHERE id = $1 AND user_id = $2",
+              [data.conversationId, auth.user.id]
+            ),
+            query<{ id: string; role: "user" | "assistant"; content: string }>(
+              `SELECT id, role, content
+               FROM botbuddy_messages
+               WHERE conversation_id = $1 AND user_id = $2 AND role IN ('user', 'assistant')
+               ORDER BY created_at DESC
+               LIMIT 8`,
+              [data.conversationId, auth.user.id]
+            ),
+          ])
+        : Promise.resolve(null),
+    ]);
+
+    const primaryBank = banksRes.rows.find((b) => b.id === data.bankId);
+    if (!primaryBank) {
+      return NextResponse.json({ error: "Selected bank not found." }, { status: 404 });
+    }
+
+    let compareBankName: string | null = null;
+    if (data.mode === "compare_banks") {
+      const cb = banksRes.rows.find((b) => b.id === data.compareBankId);
+      if (!cb) {
         return NextResponse.json({ error: "Comparison bank not found." }, { status: 404 });
       }
-      compareBankName = cbRes.rows[0].name;
+      compareBankName = cb.name;
     }
 
-    // Create or reuse conversation
-    let conversationId = data.conversationId || null;
-    if (conversationId) {
-      const checkConv = await query<{ id: string }>(
-        "SELECT id FROM botbuddy_conversations WHERE id = $1 AND user_id = $2",
-        [conversationId, auth.user.id]
-      );
-      if (checkConv.rows.length === 0) {
-        conversationId = null;
+    let conversationId: string | null = null;
+    let orderedHistory: Array<{ id: string; role: "user" | "assistant"; content: string }> = [];
+
+    if (existingConvAndHist && existingConvAndHist[0].rows.length > 0) {
+      conversationId = existingConvAndHist[0].rows[0].id;
+      orderedHistory = [...existingConvAndHist[1].rows].reverse();
+    }
+
+    if (data.regenerate && orderedHistory.length > 0) {
+      const last = orderedHistory[orderedHistory.length - 1];
+      if (last.role === "assistant") {
+        await query("DELETE FROM botbuddy_messages WHERE id = $1 AND user_id = $2", [
+          last.id,
+          auth.user.id,
+        ]);
+        orderedHistory.pop();
       }
     }
 
+    // Create conversation if new (or update metadata in background if existing)
     if (!conversationId) {
       const autoTitle =
         data.question.length > 72 ? `${data.question.slice(0, 72)}...` : data.question;
@@ -122,7 +174,7 @@ export async function POST(req: NextRequest) {
       );
       conversationId = convIns.rows[0].id;
     } else {
-      await query(
+      void query(
         `UPDATE botbuddy_conversations
          SET bank_id = $1,
              compare_bank_id = $2,
@@ -142,56 +194,136 @@ export async function POST(req: NextRequest) {
           conversationId,
           auth.user.id,
         ]
-      );
+      ).catch(() => {});
     }
 
-    // Fetch recent history for follow-up context
-    const histRes = await query<{ id: string; role: "user" | "assistant"; content: string }>(
-      `SELECT id, role, content
-       FROM botbuddy_messages
-       WHERE conversation_id = $1 AND user_id = $2 AND role IN ('user', 'assistant')
-       ORDER BY created_at DESC
-       LIMIT 10`,
-      [conversationId, auth.user.id]
-    );
-    const orderedHistory = [...histRes.rows].reverse();
-
-    if (data.regenerate && orderedHistory.length > 0) {
-      const last = orderedHistory[orderedHistory.length - 1];
-      if (last.role === "assistant") {
-        await query("DELETE FROM botbuddy_messages WHERE id = $1 AND user_id = $2", [
-          last.id,
-          auth.user.id,
-        ]);
-        orderedHistory.pop();
-      }
-    }
-
-    // Save user message unless regenerating existing turn
-    let userMessageId: string | null = null;
-    if (!data.regenerate) {
-      const userMsgIns = await query<{ id: string }>(
-        `INSERT INTO botbuddy_messages (user_id, conversation_id, role, content, language, citations)
-         VALUES ($1, $2, 'user', $3, $4, '[]'::jsonb)
-         RETURNING id`,
-        [auth.user.id, conversationId, data.question, data.language]
-      );
-      userMessageId = userMsgIns.rows[0].id;
-    }
-
-    // Build context-aware retrieval query for follow-up questions
+    // Check version-invalidated RAG cache BEFORE running retrieval or Gemini!
+    const hasLiveVision = Boolean(data.liveVisionImages && data.liveVisionImages.length > 0);
     const lastUserTurn = [...orderedHistory]
       .reverse()
       .find((m) => m.role === "user")?.content;
     const isShortFollowUp =
       data.question.split(/\s+/).length <= 7 &&
       Boolean(lastUserTurn) &&
-      !/\b(page|section|material|board|elements|design|banking hall|hvac|mep)\b/i.test(data.question);
+      !/\b(page|section|material|board|elements|design|banking hall|hvac|mep|floor|plan|drawing)\b/i.test(
+        data.question
+      );
     const retrievalQuery = isShortFollowUp
       ? `${lastUserTurn} — Follow-up: ${data.question}`
       : data.question;
 
-    // Hybrid Semantic + Full-Text + Exact-Page RAG Retrieval strictly scoped to selected bank(s)
+    const canUseCache = !data.regenerate && !hasLiveVision;
+    const cacheKey = buildRagCacheKey({
+      userId: auth.user.id,
+      mode: data.mode,
+      bankId: data.bankId,
+      compareBankId: data.compareBankId,
+      documentId: data.documentId,
+      compareDocumentId: data.compareDocumentId,
+      language: data.language,
+      question: retrievalQuery,
+      scopeVersion,
+      historyContextKey: isShortFollowUp ? lastUserTurn : "",
+    });
+
+    // Insert user message in parallel with cache check!
+    const [userMsgRes, cachedHit] = await Promise.all([
+      !data.regenerate
+        ? query<{ id: string }>(
+            `INSERT INTO botbuddy_messages (user_id, conversation_id, role, content, language, citations)
+             VALUES ($1, $2, 'user', $3, $4, '[]'::jsonb)
+             RETURNING id`,
+            [auth.user.id, conversationId, data.question, data.language]
+          )
+        : Promise.resolve({ rows: [] as Array<{ id: string }> }),
+      canUseCache ? getCachedRagAnswer(cacheKey, auth.user.id) : Promise.resolve(null),
+    ]);
+
+    const userMessageId = userMsgRes.rows[0]?.id || null;
+
+    // FAST PATH: Cache Hit (0 Gemini calls, 0 embedding calls, instant citations + page images!)
+    if (cachedHit) {
+      const assistantIns = await query<{ id: string; created_at: Date }>(
+        `INSERT INTO botbuddy_messages (
+          user_id, conversation_id, role, content, language, citations, metadata
+        )
+        VALUES ($1, $2, 'assistant', $3, $4, $5::jsonb, $6::jsonb)
+        RETURNING id, created_at`,
+        [
+          auth.user.id,
+          conversationId,
+          cachedHit.answer,
+          data.language,
+          JSON.stringify(cachedHit.citations),
+          JSON.stringify({
+            model: cachedHit.model,
+            cached: true,
+            evidenceCount: cachedHit.citations.length,
+          }),
+        ]
+      );
+
+      const messagePayload = {
+        id: assistantIns.rows[0].id,
+        conversationId,
+        role: "assistant" as const,
+        content: cachedHit.answer,
+        language: data.language,
+        citations: cachedHit.citations,
+        metadata: {
+          model: cachedHit.model,
+          cached: true,
+          evidenceCount: cachedHit.citations.length,
+        },
+        createdAt: assistantIns.rows[0].created_at.toISOString(),
+      };
+
+      if (wantsStream) {
+        const sseStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              formatSseEvent({
+                type: "meta",
+                conversationId,
+                userMessageId,
+                citations: cachedHit.citations,
+                cached: true,
+              })
+            );
+            controller.enqueue(
+              formatSseEvent({ type: "delta", delta: cachedHit.answer })
+            );
+            controller.enqueue(
+              formatSseEvent({
+                type: "done",
+                conversationId,
+                userMessageId,
+                cached: true,
+                message: messagePayload,
+              })
+            );
+            controller.close();
+          },
+        });
+        return new NextResponse(sseStream, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+          },
+        });
+      }
+
+      return NextResponse.json({
+        conversationId,
+        userMessageId,
+        cached: true,
+        message: messagePayload,
+      });
+    }
+
+    // Retrieve evidence with parallel hybrid RAG (cached query embedding + parallel FTS + direct + vector)
     const passages = await retrieveEvidenceForChat({
       userId: auth.user.id,
       mode: data.mode,
@@ -202,7 +334,6 @@ export async function POST(req: NextRequest) {
       question: retrievalQuery,
     });
 
-    // Deduplicate citations by (documentId, pageNumber) keeping highest score
     const citationMap = new Map<string, Citation>();
     for (const p of passages) {
       const key = `${p.citation.documentId}:${p.citation.pageNumber}`;
@@ -215,7 +346,7 @@ export async function POST(req: NextRequest) {
       (a, b) => b.score - a.score
     );
 
-    const generated = await generateGroundedAnswer({
+    const ragInput = {
       question: data.question,
       language: data.language,
       mode: data.mode,
@@ -234,7 +365,116 @@ export async function POST(req: NextRequest) {
         sectionTitle: img.sectionTitle ?? null,
         imageDataUrl: img.imageDataUrl,
       })),
-    });
+    };
+
+    // STREAMING SSE PATH: Send citations & page preview image URLs immediately, then stream Gemini tokens live!
+    if (wantsStream) {
+      const capturedConvId = conversationId;
+      const sseStream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            controller.enqueue(
+              formatSseEvent({
+                type: "meta",
+                conversationId: capturedConvId,
+                userMessageId,
+                citations: uniqueCitations,
+                cached: false,
+              })
+            );
+
+            const generated = await streamGroundedAnswer(ragInput, (delta) => {
+              controller.enqueue(formatSseEvent({ type: "delta", delta }));
+            });
+
+            const assistantIns = await query<{ id: string; created_at: Date }>(
+              `INSERT INTO botbuddy_messages (
+                user_id, conversation_id, role, content, language, citations, metadata
+              )
+              VALUES ($1, $2, 'assistant', $3, $4, $5::jsonb, $6::jsonb)
+              RETURNING id, created_at`,
+              [
+                auth.user.id,
+                capturedConvId,
+                generated.answer,
+                data.language,
+                JSON.stringify(uniqueCitations),
+                JSON.stringify({
+                  model: generated.model,
+                  cached: false,
+                  evidenceCount: passages.length,
+                  usedLiveVision: hasLiveVision,
+                  usage: generated.usage || null,
+                }),
+              ]
+            );
+
+            await Promise.all([
+              query("UPDATE botbuddy_conversations SET updated_at = NOW() WHERE id = $1", [
+                capturedConvId,
+              ]),
+              canUseCache && generated.answer.length > 0
+                ? setCachedRagAnswer({
+                    cacheKey,
+                    userId: auth.user.id,
+                    bankId: data.bankId,
+                    scopeVersion,
+                    language: data.language,
+                    question: retrievalQuery,
+                    answer: generated.answer,
+                    citations: uniqueCitations,
+                    model: generated.model,
+                  })
+                : Promise.resolve(),
+            ]);
+
+            controller.enqueue(
+              formatSseEvent({
+                type: "done",
+                conversationId: capturedConvId,
+                userMessageId,
+                cached: false,
+                message: {
+                  id: assistantIns.rows[0].id,
+                  conversationId: capturedConvId,
+                  role: "assistant",
+                  content: generated.answer,
+                  language: data.language,
+                  citations: uniqueCitations,
+                  metadata: {
+                    model: generated.model,
+                    cached: false,
+                    evidenceCount: passages.length,
+                    usedLiveVision: hasLiveVision,
+                  },
+                  createdAt: assistantIns.rows[0].created_at.toISOString(),
+                },
+              })
+            );
+          } catch (streamErr) {
+            const msg =
+              streamErr instanceof GeminiRateLimitError
+                ? streamErr.message
+                : "Unable to generate AI response. Please try again.";
+            controller.enqueue(formatSseEvent({ type: "error", error: msg }));
+          } finally {
+            controller.close();
+          }
+        },
+      });
+
+      return new NextResponse(sseStream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
+    // NON-STREAMING JSON PATH (backwards compatible)
+    const generated = await generateGroundedAnswer(ragInput);
 
     const assistantIns = await query<{ id: string; created_at: Date }>(
       `INSERT INTO botbuddy_messages (
@@ -250,20 +490,37 @@ export async function POST(req: NextRequest) {
         JSON.stringify(uniqueCitations),
         JSON.stringify({
           model: generated.model,
+          cached: false,
           evidenceCount: passages.length,
-          usedLiveVision: Boolean(data.liveVisionImages && data.liveVisionImages.length > 0),
+          usedLiveVision: hasLiveVision,
           usage: generated.usage || null,
         }),
       ]
     );
 
-    await query("UPDATE botbuddy_conversations SET updated_at = NOW() WHERE id = $1", [
-      conversationId,
+    await Promise.all([
+      query("UPDATE botbuddy_conversations SET updated_at = NOW() WHERE id = $1", [
+        conversationId,
+      ]),
+      canUseCache && generated.answer.length > 0
+        ? setCachedRagAnswer({
+            cacheKey,
+            userId: auth.user.id,
+            bankId: data.bankId,
+            scopeVersion,
+            language: data.language,
+            question: retrievalQuery,
+            answer: generated.answer,
+            citations: uniqueCitations,
+            model: generated.model,
+          })
+        : Promise.resolve(),
     ]);
 
     return NextResponse.json({
       conversationId,
       userMessageId,
+      cached: false,
       message: {
         id: assistantIns.rows[0].id,
         conversationId,
@@ -273,8 +530,9 @@ export async function POST(req: NextRequest) {
         citations: uniqueCitations,
         metadata: {
           model: generated.model,
+          cached: false,
           evidenceCount: passages.length,
-          usedLiveVision: Boolean(data.liveVisionImages && data.liveVisionImages.length > 0),
+          usedLiveVision: hasLiveVision,
         },
         createdAt: assistantIns.rows[0].created_at.toISOString(),
       },

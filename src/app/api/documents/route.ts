@@ -158,7 +158,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Selected bank not found." }, { status: 404 });
     }
 
-    // Duplicate detection by SHA-256 hash within the same user + bank
+    // Duplicate detection by SHA-256 hash within the same user + bank (ignore failed uploads so user can retry cleanly)
     if (!data.allowDuplicate && !data.replaceDocumentId) {
       const dupCheck = await query<{
         id: string;
@@ -169,7 +169,7 @@ export async function POST(req: NextRequest) {
       }>(
         `SELECT id, title, edition, status, page_count
          FROM botbuddy_documents
-         WHERE user_id = $1 AND bank_id = $2 AND file_hash = $3
+         WHERE user_id = $1 AND bank_id = $2 AND file_hash = $3 AND status <> 'failed'
          LIMIT 1`,
         [auth.user.id, data.bankId, data.fileHash]
       );

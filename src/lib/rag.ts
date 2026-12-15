@@ -1,6 +1,7 @@
-import { formatVectorLiteral, query } from "@/lib/db";
-import { EMBEDDING_MODEL, embedTexts } from "@/lib/gemini";
-import type { Citation, PageSearchResult } from "@/types/botbuddy";
+import { getCachedQueryEmbeddingLiteral } from "@/lib/cache";
+import { query } from "@/lib/db";
+import { EMBEDDING_MODEL } from "@/lib/gemini";
+import type { Citation, PageSearchResult, VisualRegion } from "@/types/botbuddy";
 
 export interface RetrievedPassage {
   chunkId: string;
@@ -92,6 +93,11 @@ interface CandidateRow {
   extraction_method: "text" | "ocr" | "vision" | "hybrid";
   has_visual_content: boolean;
   vision_summary: string | null;
+  thumbnail_storage_key: string | null;
+  preview_storage_key: string | null;
+  image_width: number | null;
+  image_height: number | null;
+  visual_regions: VisualRegion[] | null;
   document_id: string;
   document_title: string;
   edition: string;
@@ -100,15 +106,35 @@ interface CandidateRow {
   score: number;
 }
 
+const PAGE_SELECT_COLS = `
+  c.id AS chunk_id,
+  c.content,
+  c.page_number,
+  c.section_title,
+  p.page_label,
+  p.extraction_method,
+  p.has_visual_content,
+  p.vision_summary,
+  p.thumbnail_storage_key,
+  p.preview_storage_key,
+  p.image_width,
+  p.image_height,
+  p.visual_regions,
+  d.id AS document_id,
+  d.title AS document_title,
+  d.edition,
+  b.id AS bank_id,
+  b.name AS bank_name
+`;
+
 async function retrieveForScope(params: {
   userId: string;
   bankId: string;
   documentId?: string | null;
   question: string;
-  queryEmbedding: number[];
+  vectorLiteralPromise: Promise<{ vectorLiteral: string; cacheHit: boolean }>;
   limit: number;
 }): Promise<RetrievedPassage[]> {
-  const vecLiteral = formatVectorLiteral(params.queryEmbedding);
   const ftsQuery = buildKeywordQuery(params.question);
   const targets = detectExplicitTargets(params.question);
 
@@ -120,141 +146,119 @@ async function retrieveForScope(params: {
     ? [params.userId, params.bankId, params.documentId]
     : [params.userId, params.bankId];
 
-  const vecParamIndex = baseParams.length + 1;
-  const modelParamIndex = baseParams.length + 2;
-
-  // 1) Vector semantic search (pgvector cosine similarity scoped strictly to active embedding model)
-  const vectorSql = `
-    SELECT
-      c.id AS chunk_id,
-      c.content,
-      c.page_number,
-      c.section_title,
-      p.page_label,
-      p.extraction_method,
-      p.has_visual_content,
-      p.vision_summary,
-      d.id AS document_id,
-      d.title AS document_title,
-      d.edition,
-      b.id AS bank_id,
-      b.name AS bank_name,
-      (1 - (e.embedding <=> $${vecParamIndex}::vector))::float AS score
-    FROM botbuddy_document_embeddings e
-    JOIN botbuddy_document_chunks c ON c.id = e.chunk_id
-    JOIN botbuddy_documents d ON d.id = c.document_id
-    JOIN botbuddy_banks b ON b.id = c.bank_id
-    LEFT JOIN botbuddy_document_pages p
-      ON p.document_id = c.document_id AND p.page_number = c.page_number
-    WHERE c.user_id = $1
-      AND e.model = $${modelParamIndex}
-      AND d.status IN ('ready', 'processing')
-      ${scopeFilter}
-    ORDER BY e.embedding <=> $${vecParamIndex}::vector ASC
-    LIMIT 24
-  `;
-
-  const vectorRes = await query<CandidateRow>(vectorSql, [
-    ...baseParams,
-    vecLiteral,
-    EMBEDDING_MODEL,
-  ]);
-
-  // 2) Full-Text Keyword search (PostgreSQL tsvector GIN index)
-  let ftsRows: CandidateRow[] = [];
-  if (ftsQuery.length > 0) {
-    const ftsParamIndex = baseParams.length + 1;
-    const ftsSql = `
-      SELECT
-        c.id AS chunk_id,
-        c.content,
-        c.page_number,
-        c.section_title,
-        p.page_label,
-        p.extraction_method,
-        p.has_visual_content,
-        p.vision_summary,
-        d.id AS document_id,
-        d.title AS document_title,
-        d.edition,
-        b.id AS bank_id,
-        b.name AS bank_name,
-        ts_rank_cd(c.search_vector, websearch_to_tsquery('english', $${ftsParamIndex}))::float AS score
-      FROM botbuddy_document_chunks c
-      JOIN botbuddy_documents d ON d.id = c.document_id
-      JOIN botbuddy_banks b ON b.id = c.bank_id
-      LEFT JOIN botbuddy_document_pages p
-        ON p.document_id = c.document_id AND p.page_number = c.page_number
-      WHERE c.user_id = $1
-        AND d.status IN ('ready', 'processing')
-        ${scopeFilter}
-        AND c.search_vector @@ websearch_to_tsquery('english', $${ftsParamIndex})
-      ORDER BY score DESC
-      LIMIT 24
-    `;
-    try {
-      const ftsRes = await query<CandidateRow>(ftsSql, [...baseParams, ftsQuery]);
-      ftsRows = ftsRes.rows;
-    } catch {
-      ftsRows = [];
+  // Run Vector (chained on cached/fresh query embedding), Full-Text Search,
+  // and Direct Page/Section lookups ALL IN PARALLEL!
+  const vectorPromise: Promise<CandidateRow[]> = params.vectorLiteralPromise.then(
+    async ({ vectorLiteral }) => {
+      const vecParamIndex = baseParams.length + 1;
+      const modelParamIndex = baseParams.length + 2;
+      const vectorSql = `
+        SELECT
+          ${PAGE_SELECT_COLS},
+          (1 - (e.embedding <=> $${vecParamIndex}::vector))::float AS score
+        FROM botbuddy_document_embeddings e
+        JOIN botbuddy_document_chunks c ON c.id = e.chunk_id
+        JOIN botbuddy_documents d ON d.id = c.document_id
+        JOIN botbuddy_banks b ON b.id = c.bank_id
+        LEFT JOIN botbuddy_document_pages p
+          ON p.document_id = c.document_id AND p.page_number = c.page_number
+        WHERE c.user_id = $1
+          AND e.model = $${modelParamIndex}
+          AND d.status IN ('ready', 'processing')
+          ${scopeFilter}
+        ORDER BY e.embedding <=> $${vecParamIndex}::vector ASC
+        LIMIT 20
+      `;
+      const res = await query<CandidateRow>(vectorSql, [
+        ...baseParams,
+        vectorLiteral,
+        EMBEDDING_MODEL,
+      ]);
+      return res.rows;
     }
-  }
+  );
 
-  // 3) Direct Page / Sheet Code / Section lookup if explicitly mentioned in user question
-  let directRows: CandidateRow[] = [];
-  if (
+  const ftsPromise: Promise<CandidateRow[]> =
+    ftsQuery.length > 0
+      ? (async () => {
+          const ftsParamIndex = baseParams.length + 1;
+          const ftsSql = `
+            SELECT
+              ${PAGE_SELECT_COLS},
+              ts_rank_cd(c.search_vector, websearch_to_tsquery('english', $${ftsParamIndex}))::float AS score
+            FROM botbuddy_document_chunks c
+            JOIN botbuddy_documents d ON d.id = c.document_id
+            JOIN botbuddy_banks b ON b.id = c.bank_id
+            LEFT JOIN botbuddy_document_pages p
+              ON p.document_id = c.document_id AND p.page_number = c.page_number
+            WHERE c.user_id = $1
+              AND d.status IN ('ready', 'processing')
+              ${scopeFilter}
+              AND c.search_vector @@ websearch_to_tsquery('english', $${ftsParamIndex})
+            ORDER BY score DESC
+            LIMIT 20
+          `;
+          try {
+            const res = await query<CandidateRow>(ftsSql, [...baseParams, ftsQuery]);
+            return res.rows;
+          } catch {
+            return [];
+          }
+        })()
+      : Promise.resolve([]);
+
+  const directPromise: Promise<CandidateRow[]> =
     targets.pageNumbers.length > 0 ||
     targets.pageLabels.length > 0 ||
     targets.sectionCodes.length > 0
-  ) {
-    const conds: string[] = [];
-    const directParams: unknown[] = [...baseParams];
+      ? (async () => {
+          const conds: string[] = [];
+          const directParams: unknown[] = [...baseParams];
 
-    if (targets.pageNumbers.length > 0) {
-      directParams.push(targets.pageNumbers);
-      conds.push(`c.page_number = ANY($${directParams.length}::int[])`);
-    }
-    if (targets.pageLabels.length > 0) {
-      directParams.push(targets.pageLabels);
-      conds.push(`UPPER(COALESCE(p.page_label, '')) = ANY($${directParams.length}::text[])`);
-    }
-    if (targets.sectionCodes.length > 0) {
-      const secPatterns = targets.sectionCodes.map((s) => `${s}%`);
-      directParams.push(secPatterns);
-      conds.push(`COALESCE(c.section_title, '') ILIKE ANY($${directParams.length}::text[])`);
-    }
+          if (targets.pageNumbers.length > 0) {
+            directParams.push(targets.pageNumbers);
+            conds.push(`c.page_number = ANY($${directParams.length}::int[])`);
+          }
+          if (targets.pageLabels.length > 0) {
+            directParams.push(targets.pageLabels);
+            conds.push(
+              `UPPER(COALESCE(p.page_label, '')) = ANY($${directParams.length}::text[])`
+            );
+          }
+          if (targets.sectionCodes.length > 0) {
+            const secPatterns = targets.sectionCodes.map((s) => `${s}%`);
+            directParams.push(secPatterns);
+            conds.push(
+              `COALESCE(c.section_title, '') ILIKE ANY($${directParams.length}::text[])`
+            );
+          }
 
-    const directSql = `
-      SELECT
-        c.id AS chunk_id,
-        c.content,
-        c.page_number,
-        c.section_title,
-        p.page_label,
-        p.extraction_method,
-        p.has_visual_content,
-        p.vision_summary,
-        d.id AS document_id,
-        d.title AS document_title,
-        d.edition,
-        b.id AS bank_id,
-        b.name AS bank_name,
-        1.0::float AS score
-      FROM botbuddy_document_chunks c
-      JOIN botbuddy_documents d ON d.id = c.document_id
-      JOIN botbuddy_banks b ON b.id = c.bank_id
-      LEFT JOIN botbuddy_document_pages p
-        ON p.document_id = c.document_id AND p.page_number = c.page_number
-      WHERE c.user_id = $1
-        AND d.status IN ('ready', 'processing')
-        ${scopeFilter}
-        AND (${conds.join(" OR ")})
-      ORDER BY c.page_number ASC, c.chunk_index ASC
-      LIMIT 12
-    `;
-    const directRes = await query<CandidateRow>(directSql, directParams);
-    directRows = directRes.rows;
-  }
+          const directSql = `
+            SELECT
+              ${PAGE_SELECT_COLS},
+              1.0::float AS score
+            FROM botbuddy_document_chunks c
+            JOIN botbuddy_documents d ON d.id = c.document_id
+            JOIN botbuddy_banks b ON b.id = c.bank_id
+            LEFT JOIN botbuddy_document_pages p
+              ON p.document_id = c.document_id AND p.page_number = c.page_number
+            WHERE c.user_id = $1
+              AND d.status IN ('ready', 'processing')
+              ${scopeFilter}
+              AND (${conds.join(" OR ")})
+            ORDER BY c.page_number ASC, c.chunk_index ASC
+            LIMIT 10
+          `;
+          const res = await query<CandidateRow>(directSql, directParams);
+          return res.rows;
+        })()
+      : Promise.resolve([]);
+
+  const [vectorRows, ftsRows, directRows] = await Promise.all([
+    vectorPromise,
+    ftsPromise,
+    directPromise,
+  ]);
 
   // Reciprocal Rank Fusion (RRF)
   const fused = new Map<
@@ -279,7 +283,7 @@ async function retrieveForScope(params: {
     });
   };
 
-  addRanked(vectorRes.rows, 1.0, true);
+  addRanked(vectorRows, 1.0, true);
   addRanked(ftsRows, 0.85, false);
   addRanked(directRows, 1.35, false);
 
@@ -293,7 +297,11 @@ async function retrieveForScope(params: {
 
   for (const item of sorted) {
     if (selected.length >= params.limit) break;
-    if (item.vectorScore > 0 && item.vectorScore < minVectorThreshold && item.rrfScore < 0.028) {
+    if (
+      item.vectorScore > 0 &&
+      item.vectorScore < minVectorThreshold &&
+      item.rrfScore < 0.028
+    ) {
       continue;
     }
 
@@ -302,6 +310,10 @@ async function retrieveForScope(params: {
     const maxPerPage = targets.pageNumbers.includes(item.row.page_number) ? 4 : 2;
     if (used >= maxPerPage) continue;
     perPageCount.set(pageKey, used + 1);
+
+    const hasPreview = Boolean(
+      item.row.thumbnail_storage_key || item.row.preview_storage_key
+    );
 
     selected.push({
       chunkId: item.row.chunk_id,
@@ -320,6 +332,18 @@ async function retrieveForScope(params: {
         hasVisualContent: Boolean(item.row.has_visual_content),
         excerpt: item.row.content.slice(0, 260).replace(/\s+/g, " ").trim(),
         score: Number((item.vectorScore || item.rrfScore * 20).toFixed(3)),
+        // Serve page previews strictly via authorized server route (never expose Blob URLs!)
+        thumbnailUrl: hasPreview
+          ? `/api/documents/${item.row.document_id}/pages/${item.row.page_number}/image?variant=thumb`
+          : null,
+        previewUrl: hasPreview
+          ? `/api/documents/${item.row.document_id}/pages/${item.row.page_number}/image?variant=full`
+          : null,
+        imageWidth: item.row.image_width,
+        imageHeight: item.row.image_height,
+        visualRegions: Array.isArray(item.row.visual_regions)
+          ? item.row.visual_regions
+          : [],
       },
     });
   }
@@ -336,7 +360,8 @@ export async function retrieveEvidenceForChat(params: {
   compareDocumentId?: string | null;
   question: string;
 }): Promise<RetrievedPassage[]> {
-  const [queryEmbedding] = await embedTexts([params.question], "RETRIEVAL_QUERY");
+  // Single shared promise — FTS & Direct lookups run immediately in parallel with embedding!
+  const vectorLiteralPromise = getCachedQueryEmbeddingLiteral(params.question);
 
   if (params.mode === "compare_banks" && params.compareBankId) {
     const [bankA, bankB] = await Promise.all([
@@ -344,14 +369,14 @@ export async function retrieveEvidenceForChat(params: {
         userId: params.userId,
         bankId: params.bankId,
         question: params.question,
-        queryEmbedding,
+        vectorLiteralPromise,
         limit: 6,
       }),
       retrieveForScope({
         userId: params.userId,
         bankId: params.compareBankId,
         question: params.question,
-        queryEmbedding,
+        vectorLiteralPromise,
         limit: 6,
       }),
     ]);
@@ -369,7 +394,7 @@ export async function retrieveEvidenceForChat(params: {
         bankId: params.bankId,
         documentId: params.documentId,
         question: params.question,
-        queryEmbedding,
+        vectorLiteralPromise,
         limit: 6,
       }),
       retrieveForScope({
@@ -377,7 +402,7 @@ export async function retrieveEvidenceForChat(params: {
         bankId: params.bankId,
         documentId: params.compareDocumentId,
         question: params.question,
-        queryEmbedding,
+        vectorLiteralPromise,
         limit: 6,
       }),
     ]);
@@ -389,8 +414,8 @@ export async function retrieveEvidenceForChat(params: {
     bankId: params.bankId,
     documentId: params.mode === "single_document" ? params.documentId : null,
     question: params.question,
-    queryEmbedding,
-    limit: 10,
+    vectorLiteralPromise,
+    limit: 8,
   });
 }
 

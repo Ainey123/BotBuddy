@@ -121,10 +121,29 @@ export function BotBuddyApp() {
     return () => window.removeEventListener("beforeinstallprompt", handler);
   }, []);
 
-  // Load saved local preferences + check session asynchronously
+  const refreshWorkspace = useCallback(async () => {
+    const res = await fetch("/api/workspace");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.user) {
+      const u = data.user as UserProfile;
+      setUser(u);
+      setSettingsName(u.fullName);
+    }
+    if (data.stats) setDashboardStats(data.stats);
+    const bankList = (data.banks || []) as BankRecord[];
+    setBanks(bankList);
+    setActiveBankId((prev) =>
+      prev && bankList.some((x) => x.id === prev) ? prev : bankList[0]?.id || ""
+    );
+    setDocuments(data.documents || []);
+    setConversations(data.conversations || []);
+  }, []);
+
+  // Single-request parallel workspace bootstrap (replaces 5 separate startup requests!)
   useEffect(() => {
     let active = true;
-    fetch("/api/auth/me")
+    fetch("/api/workspace")
       .then((r) => r.json())
       .then((data) => {
         if (!active) return;
@@ -150,6 +169,14 @@ export function BotBuddyApp() {
             // Ignore storage errors
           }
         }
+        if (data.stats) setDashboardStats(data.stats);
+        const bankList = (data.banks || []) as BankRecord[];
+        setBanks(bankList);
+        setActiveBankId((prev) =>
+          prev && bankList.some((x) => x.id === prev) ? prev : bankList[0]?.id || ""
+        );
+        setDocuments(data.documents || []);
+        setConversations(data.conversations || []);
       })
       .catch(() => {})
       .finally(() => {
@@ -160,50 +187,16 @@ export function BotBuddyApp() {
     };
   }, []);
 
-  const refreshWorkspace = useCallback(async () => {
-    const [dashRes, banksRes, docsRes, convRes] = await Promise.all([
-      fetch("/api/dashboard"),
-      fetch("/api/banks"),
-      fetch("/api/documents?pageSize=50"),
-      fetch("/api/conversations"),
-    ]);
-
-    if (dashRes.ok) {
-      const d = await dashRes.json();
-      if (d.stats) setDashboardStats(d.stats);
-    }
-    if (banksRes.ok) {
-      const b = await banksRes.json();
-      const bankList = (b.banks || []) as BankRecord[];
-      setBanks(bankList);
-      setActiveBankId((prev) =>
-        prev && bankList.some((x) => x.id === prev) ? prev : bankList[0]?.id || ""
-      );
-    }
-    if (docsRes.ok) {
-      const dc = await docsRes.json();
-      setDocuments(dc.documents || []);
-    }
-    if (convRes.ok) {
-      const cv = await convRes.json();
-      setConversations(cv.conversations || []);
-    }
+  const handleConversationActivity = useCallback((conv: ConversationRecord) => {
+    setConversations((prev) => {
+      const rest = prev.filter((c) => c.id !== conv.id);
+      return [conv, ...rest];
+    });
+    setDashboardStats((prev) => ({
+      ...prev,
+      totalConversations: Math.max(prev.totalConversations, 1),
+    }));
   }, []);
-
-  useEffect(() => {
-    if (!user) return;
-    let active = true;
-    const load = async () => {
-      await Promise.resolve();
-      if (active) {
-        await refreshWorkspace();
-      }
-    };
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [user, refreshWorkspace]);
 
   const handleLanguageChange = async (nextLang: Language) => {
     setLanguage(nextLang);
@@ -732,6 +725,7 @@ export function BotBuddyApp() {
               messages={messages}
               onMessagesChange={setMessages}
               onConversationChange={setActiveConversation}
+              onConversationActivity={handleConversationActivity}
               onRefreshWorkspace={refreshWorkspace}
               onOpenViewer={(doc) => setViewerDoc(doc)}
             />

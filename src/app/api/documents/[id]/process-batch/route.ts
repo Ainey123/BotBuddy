@@ -1,3 +1,4 @@
+import { put } from "@vercel/blob";
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
@@ -14,6 +15,14 @@ import { checkRateLimit } from "@/lib/rate-limit";
 
 export const maxDuration = 60;
 
+const visualRegionSchema = z.object({
+  label: z.string().max(80),
+  x: z.number().min(0).max(100),
+  y: z.number().min(0).max(100),
+  w: z.number().min(1).max(100),
+  h: z.number().min(1).max(100),
+});
+
 const pageInputSchema = z.object({
   pageNumber: z.number().int().min(1).max(5000),
   rawText: z.string().max(120_000).default(""),
@@ -21,6 +30,11 @@ const pageInputSchema = z.object({
   sectionTitle: z.string().max(240).optional().nullable(),
   pageLabel: z.string().max(60).optional().nullable(),
   imageDataUrl: z.string().max(3_500_000).optional().nullable(),
+  thumbnailDataUrl: z.string().max(600_000).optional().nullable(),
+  previewDataUrl: z.string().max(2_500_000).optional().nullable(),
+  imageWidth: z.number().int().min(1).max(10000).optional().nullable(),
+  imageHeight: z.number().int().min(1).max(10000).optional().nullable(),
+  visualRegions: z.array(visualRegionSchema).max(8).optional(),
   forceVision: z.boolean().optional().default(false),
 });
 
@@ -30,6 +44,20 @@ const batchSchema = z.object({
   totalPages: z.number().int().min(1).max(5000).optional(),
 });
 
+function decodeImageDataUrl(
+  dataUrl: string
+): { buffer: Buffer; mimeType: string; ext: string } | null {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) return null;
+  const mimeType = match[1];
+  const ext = mimeType.includes("webp")
+    ? "webp"
+    : mimeType.includes("png")
+    ? "png"
+    : "jpg";
+  return { buffer: Buffer.from(match[2], "base64"), mimeType, ext };
+}
+
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
@@ -38,7 +66,7 @@ export async function POST(
   if (auth.error) return auth.error;
   const { id: documentId } = await context.params;
 
-  const rl = checkRateLimit(`process-batch:${auth.user.id}`, 180, 10 * 60_000);
+  const rl = checkRateLimit(`process-batch:${auth.user.id}`, 240, 10 * 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Processing rate limit reached. Please pause briefly and retry." },
@@ -76,6 +104,86 @@ export async function POST(
     }
 
     const doc = docRes.rows[0];
+    const pageNumbers = parsed.data.pages.map((p) => p.pageNumber);
+
+    // Fetch existing processed pages so we NEVER re-run OCR/Vision on already-processed pages!
+    const existingPagesRes = await query<{
+      page_number: number;
+      ocr_text: string;
+      vision_summary: string;
+      extraction_method: "text" | "ocr" | "vision" | "hybrid";
+      thumbnail_storage_key: string | null;
+      preview_storage_key: string | null;
+    }>(
+      `SELECT page_number, ocr_text, vision_summary, extraction_method,
+              thumbnail_storage_key, preview_storage_key
+       FROM botbuddy_document_pages
+       WHERE document_id = $1 AND user_id = $2 AND page_number = ANY($3::int[])`,
+      [doc.id, auth.user.id, pageNumbers]
+    );
+    const existingPageMap = new Map(
+      existingPagesRes.rows.map((r) => [r.page_number, r])
+    );
+
+    // Upload page thumbnails & HD previews to Private Vercel Blob in parallel
+    const blobStorageEnabled = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+    const uploadedImages = new Map<
+      number,
+      { thumbUrl: string | null; previewUrl: string | null }
+    >();
+
+    if (blobStorageEnabled) {
+      await Promise.all(
+        parsed.data.pages.map(async (p) => {
+          const existing = existingPageMap.get(p.pageNumber);
+          const basePath = `botbuddy/${auth.user.id}/${doc.bank_id}/${doc.id}/pages/p-${String(
+            p.pageNumber
+          ).padStart(4, "0")}`;
+
+          let thumbUrl = existing?.thumbnail_storage_key || null;
+          let previewUrl = existing?.preview_storage_key || null;
+
+          const uploads: Array<Promise<void>> = [];
+          if (p.thumbnailDataUrl && !thumbUrl) {
+            const decoded = decodeImageDataUrl(p.thumbnailDataUrl);
+            if (decoded) {
+              uploads.push(
+                put(`${basePath}-thumb.${decoded.ext}`, decoded.buffer, {
+                  access: "private",
+                  contentType: decoded.mimeType,
+                  addRandomSuffix: false,
+                  allowOverwrite: true,
+                })
+                  .then((b) => {
+                    thumbUrl = b.url;
+                  })
+                  .catch(() => {})
+              );
+            }
+          }
+          if (p.previewDataUrl && !previewUrl) {
+            const decoded = decodeImageDataUrl(p.previewDataUrl);
+            if (decoded) {
+              uploads.push(
+                put(`${basePath}-full.${decoded.ext}`, decoded.buffer, {
+                  access: "private",
+                  contentType: decoded.mimeType,
+                  addRandomSuffix: false,
+                  allowOverwrite: true,
+                })
+                  .then((b) => {
+                    previewUrl = b.url;
+                  })
+                  .catch(() => {})
+              );
+            }
+          }
+          if (uploads.length > 0) await Promise.all(uploads);
+          uploadedImages.set(p.pageNumber, { thumbUrl, previewUrl });
+        })
+      );
+    }
+
     const allChunksToInsert: Array<{
       pageNumber: number;
       chunkIndex: number;
@@ -90,6 +198,11 @@ export async function POST(
     let batchVisualPages = 0;
 
     for (const p of parsed.data.pages) {
+      const existing = existingPageMap.get(p.pageNumber);
+      const alreadyHasVision = Boolean(
+        existing && (existing.ocr_text.trim().length > 0 || existing.vision_summary.trim().length > 0)
+      );
+
       const analysis = analyzePageCharacteristics(
         p.rawText,
         p.pageNumber,
@@ -98,17 +211,25 @@ export async function POST(
 
       let sectionTitle = p.sectionTitle || analysis.detectedSection || null;
       const pageLabel = p.pageLabel || analysis.detectedPageLabel || null;
-      let ocrText = "";
-      let visionSummary = "";
-      let extractionMethod: "text" | "ocr" | "vision" | "hybrid" = "text";
+      let ocrText = existing?.ocr_text || "";
+      let visionSummary = existing?.vision_summary || "";
+      let extractionMethod: "text" | "ocr" | "vision" | "hybrid" =
+        existing?.extraction_method || "text";
 
+      const visionImageSource = p.imageDataUrl || p.previewDataUrl || null;
       const hasValidImage =
-        typeof p.imageDataUrl === "string" && p.imageDataUrl.startsWith("data:image/");
+        typeof visionImageSource === "string" &&
+        visionImageSource.startsWith("data:image/");
 
-      if (hasValidImage && (p.forceVision || analysis.needsAutoVisionOcr)) {
+      // Never re-run OCR/Vision on pages that were already successfully OCR'd
+      if (
+        !alreadyHasVision &&
+        hasValidImage &&
+        (p.forceVision || analysis.needsAutoVisionOcr)
+      ) {
         try {
           const vision = await analyzePageImageWithVision({
-            imageDataUrl: p.imageDataUrl!,
+            imageDataUrl: visionImageSource!,
             bankName: doc.bank_name,
             documentTitle: doc.title,
             pageNumber: p.pageNumber,
@@ -129,9 +250,15 @@ export async function POST(
           if (vision.detectedSection && !sectionTitle) {
             sectionTitle = vision.detectedSection;
           }
-          extractionMethod = analysis.cleanText.length > 80 && !analysis.hasGarbledText ? "hybrid" : "vision";
+          extractionMethod =
+            analysis.cleanText.length > 80 && !analysis.hasGarbledText
+              ? "hybrid"
+              : "vision";
           batchOcrUsed += 1;
         } catch (visionErr) {
+          if (visionErr instanceof GeminiRateLimitError) {
+            throw visionErr;
+          }
           console.error(
             `Vision OCR failed on page ${p.pageNumber}:`,
             visionErr instanceof Error ? visionErr.message : "unknown"
@@ -139,11 +266,14 @@ export async function POST(
         }
       }
 
-      if (analysis.hasVisualContent || extractionMethod === "vision" || extractionMethod === "hybrid") {
+      if (
+        analysis.hasVisualContent ||
+        extractionMethod === "vision" ||
+        extractionMethod === "hybrid"
+      ) {
         batchVisualPages += 1;
       }
 
-      // Build clean combined text for chunking (discard garbled raw text when Vision OCR succeeded)
       const combinedParts: string[] = [];
       if (visionSummary) combinedParts.push(`Visual Overview:\n${visionSummary}`);
       if (ocrText) combinedParts.push(`Vision/OCR Extracted Content:\n${ocrText}`);
@@ -152,14 +282,20 @@ export async function POST(
       }
       const combinedText = combinedParts.join("\n\n").trim();
 
-      // Upsert page row
+      const imgs = uploadedImages.get(p.pageNumber);
+      const regions =
+        p.visualRegions && p.visualRegions.length > 0
+          ? p.visualRegions
+          : analysis.visualRegions;
+
       await query(
         `INSERT INTO botbuddy_document_pages (
           user_id, bank_id, document_id, page_number, page_label, section_title,
           extracted_text, ocr_text, vision_summary, extraction_method,
-          has_visual_content, is_scanned, has_garbled_text, char_count
+          has_visual_content, is_scanned, has_garbled_text, char_count,
+          thumbnail_storage_key, preview_storage_key, image_width, image_height, visual_regions
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
         ON CONFLICT (document_id, page_number) DO UPDATE SET
           page_label = COALESCE(EXCLUDED.page_label, botbuddy_document_pages.page_label),
           section_title = COALESCE(EXCLUDED.section_title, botbuddy_document_pages.section_title),
@@ -171,6 +307,14 @@ export async function POST(
           is_scanned = EXCLUDED.is_scanned,
           has_garbled_text = EXCLUDED.has_garbled_text,
           char_count = EXCLUDED.char_count,
+          thumbnail_storage_key = COALESCE(EXCLUDED.thumbnail_storage_key, botbuddy_document_pages.thumbnail_storage_key),
+          preview_storage_key = COALESCE(EXCLUDED.preview_storage_key, botbuddy_document_pages.preview_storage_key),
+          image_width = COALESCE(EXCLUDED.image_width, botbuddy_document_pages.image_width),
+          image_height = COALESCE(EXCLUDED.image_height, botbuddy_document_pages.image_height),
+          visual_regions = CASE
+            WHEN jsonb_array_length(EXCLUDED.visual_regions) > 0 THEN EXCLUDED.visual_regions
+            ELSE botbuddy_document_pages.visual_regions
+          END,
           updated_at = NOW()`,
         [
           auth.user.id,
@@ -187,10 +331,14 @@ export async function POST(
           analysis.isScannedOrSparse,
           analysis.hasGarbledText,
           combinedText.length,
+          imgs?.thumbUrl || null,
+          imgs?.previewUrl || null,
+          p.imageWidth ?? null,
+          p.imageHeight ?? null,
+          JSON.stringify(regions),
         ]
       );
 
-      // Clear previous chunks for this page before inserting updated chunks
       await query(
         "DELETE FROM botbuddy_document_chunks WHERE document_id = $1 AND page_number = $2 AND user_id = $3",
         [doc.id, p.pageNumber, auth.user.id]
@@ -221,10 +369,11 @@ export async function POST(
       }
     }
 
-    // Reuse cached embeddings for identical content hashes within this user's workspace
     let insertedChunkCount = 0;
     if (allChunksToInsert.length > 0) {
-      const uniqueHashes = Array.from(new Set(allChunksToInsert.map((c) => c.contentHash)));
+      const uniqueHashes = Array.from(
+        new Set(allChunksToInsert.map((c) => c.contentHash))
+      );
       const cachedRes = await query<{ content_hash: string; embedding_text: string }>(
         `SELECT DISTINCT ON (c.content_hash) c.content_hash, e.embedding::text AS embedding_text
          FROM botbuddy_document_chunks c
@@ -232,7 +381,9 @@ export async function POST(
          WHERE c.user_id = $1 AND e.model = $2 AND c.content_hash = ANY($3::text[])`,
         [auth.user.id, EMBEDDING_MODEL, uniqueHashes]
       );
-      const cachedMap = new Map(cachedRes.rows.map((r) => [r.content_hash, r.embedding_text]));
+      const cachedMap = new Map(
+        cachedRes.rows.map((r) => [r.content_hash, r.embedding_text])
+      );
 
       const missingIndices: number[] = [];
       const missingTexts: string[] = [];
@@ -296,7 +447,6 @@ export async function POST(
       }
     }
 
-    // Recompute accurate totals from DB
     const aggRes = await query<{
       pages_done: string;
       ocr_done: string;

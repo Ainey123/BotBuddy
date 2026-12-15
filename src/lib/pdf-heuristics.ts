@@ -1,3 +1,5 @@
+import type { VisualRegion } from "@/types/botbuddy";
+
 export interface PageAnalysis {
   isScannedOrSparse: boolean;
   hasGarbledText: boolean;
@@ -6,6 +8,7 @@ export interface PageAnalysis {
   detectedSection: string | null;
   detectedPageLabel: string | null;
   cleanText: string;
+  visualRegions: VisualRegion[];
 }
 
 const VISUAL_BOARD_PATTERNS = [
@@ -218,6 +221,7 @@ export function analyzePageCharacteristics(
     (isVisualBoard && !isSimpleSectionDivider);
 
   const { section, pageLabel } = extractSectionAndLabel(cleanText);
+  const visualRegions = inferDefaultVisualRegions(cleanText, isVisualBoard, isDrawingText);
 
   return {
     isScannedOrSparse,
@@ -227,7 +231,42 @@ export function analyzePageCharacteristics(
     detectedSection: section,
     detectedPageLabel: pageLabel,
     cleanText,
+    visualRegions,
   };
+}
+
+export function inferDefaultVisualRegions(
+  text: string,
+  isVisualBoard: boolean,
+  isDrawing: boolean
+): VisualRegion[] {
+  if (/material\s*board/i.test(text)) {
+    return [
+      { label: "Material Legend (01–22)", x: 84, y: 12, w: 16, h: 61 },
+      { label: "Corian & Laminates (01–08)", x: 4, y: 5, w: 80, h: 43 },
+      { label: "Stone, Tile & Fabric (09–17)", x: 25, y: 42, w: 58, h: 53 },
+      { label: "Brand Paints (18–22)", x: 5, y: 52, w: 23, h: 44 },
+      { label: "Title Block (B-02)", x: 84, y: 69, w: 16, h: 30 },
+    ];
+  }
+  if (isVisualBoard) {
+    return [
+      { label: "Upper Graphic Panel", x: 0, y: 8, w: 100, h: 48 },
+      { label: "Lower Detail Panel", x: 0, y: 48, w: 100, h: 52 },
+    ];
+  }
+  if (isDrawing) {
+    return [
+      { label: "Top-Left Plan", x: 0, y: 0, w: 56, h: 56 },
+      { label: "Top-Right Plan", x: 44, y: 0, w: 56, h: 56 },
+      { label: "Bottom-Left Plan", x: 0, y: 44, w: 56, h: 56 },
+      { label: "Title Block & Notes", x: 52, y: 52, w: 48, h: 48 },
+    ];
+  }
+  return [
+    { label: "Upper Half", x: 0, y: 0, w: 100, h: 54 },
+    { label: "Lower Half", x: 0, y: 46, w: 100, h: 54 },
+  ];
 }
 
 export interface TextChunk {

@@ -165,7 +165,8 @@ export async function uploadAndIndexPdf(params: {
       body: JSON.stringify({ storageKey: uploadedBlob.url }),
     });
 
-    const BATCH_SIZE = 8;
+    // Batch 4 pages per POST so compressed thumbnails + HD previews stay comfortably under 4.5 MB
+    const BATCH_SIZE = 4;
     const enableAutoVision = params.enableAutoVision !== false;
     let carrySection: string | null = null;
     // Cap auto-Vision pages per upload to respect Gemini free-tier RPM/RPD cleanly;

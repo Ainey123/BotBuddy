@@ -1,6 +1,7 @@
 "use client";
 
 import { analyzePageCharacteristics } from "@/lib/pdf-heuristics";
+import type { VisualRegion } from "@/types/botbuddy";
 
 type PdfJsModule = typeof import("pdfjs-dist");
 let pdfjsPromise: Promise<PdfJsModule> | null = null;
@@ -18,8 +19,6 @@ export async function getPdfJs(): Promise<PdfJsModule> {
 }
 
 export async function computeFileSha256(file: File): Promise<string> {
-  // For huge files (>120 MB) on mobile browsers, hash head + middle + tail + size
-  // to stay fast & memory-safe while remaining collision-resistant; for <=120 MB hash full file!
   if (file.size <= 120 * 1024 * 1024) {
     const buf = await file.arrayBuffer();
     const digest = await crypto.subtle.digest("SHA-256", buf);
@@ -61,7 +60,23 @@ export interface ExtractedPdfPagePayload {
   sectionTitle: string | null;
   pageLabel: string | null;
   imageDataUrl: string | null;
+  thumbnailDataUrl: string | null;
+  previewDataUrl: string | null;
+  imageWidth: number | null;
+  imageHeight: number | null;
+  visualRegions: VisualRegion[];
   forceVision: boolean;
+}
+
+function encodeCanvasCompact(canvas: HTMLCanvasElement, quality: number): string {
+  // Prefer WebP when supported by browser for 35% smaller thumbnails; fallback to JPEG
+  try {
+    const webp = canvas.toDataURL("image/webp", quality);
+    if (webp.startsWith("data:image/webp")) return webp;
+  } catch {
+    // Fallback to JPEG
+  }
+  return canvas.toDataURL("image/jpeg", quality);
 }
 
 /**
@@ -103,8 +118,73 @@ export async function renderPdfPageToDataUrl(
 }
 
 /**
- * Extracts text with layout preservation (reconstructing line breaks & tables using Y coordinates)
- * and checks operator lists to detect embedded raster images / scanned drawings.
+ * Renders a PDF page ONCE to produce BOTH:
+ * 1) High-resolution preview (for architectural drawings, material boards, tables & lightbox zoom)
+ * 2) Compressed thumbnail (for instant lazy-loaded inline chat display)
+ */
+export async function renderPdfPageThumbAndPreview(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  pdfDoc: any,
+  pageNumber: number,
+  highRes: boolean
+): Promise<{
+  thumbnailDataUrl: string;
+  previewDataUrl: string;
+  width: number;
+  height: number;
+}> {
+  const page = await pdfDoc.getPage(pageNumber);
+  const baseViewport = page.getViewport({ scale: 1 });
+  const maxDim = highRes ? 1480 : 1120;
+  const scale = Math.min(
+    2.0,
+    Math.max(0.85, maxDim / Math.max(baseViewport.width, baseViewport.height))
+  );
+  const viewport = page.getViewport({ scale });
+
+  const fullCanvas = document.createElement("canvas");
+  fullCanvas.width = Math.ceil(viewport.width);
+  fullCanvas.height = Math.ceil(viewport.height);
+  const fullCtx = fullCanvas.getContext("2d");
+  if (!fullCtx) {
+    page.cleanup?.();
+    throw new Error("Canvas 2D context unavailable.");
+  }
+
+  fullCtx.fillStyle = "#ffffff";
+  fullCtx.fillRect(0, 0, fullCanvas.width, fullCanvas.height);
+  await page.render({ canvasContext: fullCtx, viewport }).promise;
+  page.cleanup?.();
+
+  const width = fullCanvas.width;
+  const height = fullCanvas.height;
+  const previewDataUrl = fullCanvas.toDataURL("image/jpeg", highRes ? 0.82 : 0.76);
+
+  // Downscale cleanly to fast compressed thumbnail (~480px max dimension)
+  const thumbRatio = Math.min(1, 480 / Math.max(width, height));
+  const thumbCanvas = document.createElement("canvas");
+  thumbCanvas.width = Math.max(1, Math.round(width * thumbRatio));
+  thumbCanvas.height = Math.max(1, Math.round(height * thumbRatio));
+  const thumbCtx = thumbCanvas.getContext("2d");
+  let thumbnailDataUrl = previewDataUrl;
+  if (thumbCtx) {
+    thumbCtx.fillStyle = "#ffffff";
+    thumbCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+    thumbCtx.drawImage(fullCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
+    thumbnailDataUrl = encodeCanvasCompact(thumbCanvas, 0.72);
+  }
+
+  fullCanvas.width = 0;
+  fullCanvas.height = 0;
+  thumbCanvas.width = 0;
+  thumbCanvas.height = 0;
+
+  return { thumbnailDataUrl, previewDataUrl, width, height };
+}
+
+/**
+ * Extracts text with layout preservation, detects visual/drawing/garbled sheets,
+ * and generates both thumbnail & HD preview images for every PDF page.
  */
 export async function extractSinglePdfPage(params: {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -122,7 +202,6 @@ export async function extractSinglePdfPage(params: {
   const page = await params.pdfDoc.getPage(params.pageNumber);
   const textContent = await page.getTextContent();
 
-  // Reconstruct lines using vertical Y positions so tables & columns stay structured
   const items = (textContent.items as Array<{ str?: string; transform?: number[] }>).filter(
     (it) => typeof it.str === "string" && it.str.length > 0
   );
@@ -145,7 +224,6 @@ export async function extractSinglePdfPage(params: {
   if (currentLine.trim()) lines.push(currentLine.trim());
   const rawText = lines.join("\n").replace(/[ \t]{2,}/g, " ");
 
-  // Detect embedded images via operator list
   let hasEmbeddedImages = false;
   try {
     const ops = await page.getOperatorList();
@@ -170,21 +248,30 @@ export async function extractSinglePdfPage(params: {
   const analysis = analyzePageCharacteristics(rawText, params.pageNumber, hasEmbeddedImages);
   const nextSection = analysis.detectedSection || params.carrySection;
 
-  let imageDataUrl: string | null = null;
-  let usedVisionRender = false;
-
-  const canRenderVision =
+  const canRunVision =
     params.enableAutoVisionRender !== false &&
     (params.maxAutoVisionRemaining ?? 999) > 0 &&
     analysis.needsAutoVisionOcr;
 
-  if (canRenderVision) {
-    try {
-      imageDataUrl = await renderPdfPageToDataUrl(params.pdfDoc, params.pageNumber, 1550, 0.84);
-      usedVisionRender = true;
-    } catch {
-      imageDataUrl = null;
-    }
+  // Always generate a real thumbnail + preview image for EVERY PDF page during ingestion
+  let thumbnailDataUrl: string | null = null;
+  let previewDataUrl: string | null = null;
+  let imageWidth: number | null = null;
+  let imageHeight: number | null = null;
+
+  try {
+    const rendered = await renderPdfPageThumbAndPreview(
+      params.pdfDoc,
+      params.pageNumber,
+      analysis.hasVisualContent || canRunVision
+    );
+    thumbnailDataUrl = rendered.thumbnailDataUrl;
+    previewDataUrl = rendered.previewDataUrl;
+    imageWidth = rendered.width;
+    imageHeight = rendered.height;
+  } catch {
+    thumbnailDataUrl = null;
+    previewDataUrl = null;
   }
 
   return {
@@ -194,10 +281,16 @@ export async function extractSinglePdfPage(params: {
       hasEmbeddedImages,
       sectionTitle: nextSection,
       pageLabel: analysis.detectedPageLabel,
-      imageDataUrl,
-      forceVision: usedVisionRender,
+      // Reuse the rendered HD preview image directly for Vision OCR (zero double-rendering!)
+      imageDataUrl: canRunVision ? previewDataUrl : null,
+      thumbnailDataUrl,
+      previewDataUrl,
+      imageWidth,
+      imageHeight,
+      visualRegions: analysis.visualRegions,
+      forceVision: Boolean(canRunVision && previewDataUrl),
     },
     nextSection,
-    usedVisionRender,
+    usedVisionRender: Boolean(canRunVision && previewDataUrl),
   };
 }

@@ -8,6 +8,17 @@ import type { Language, UserProfile } from "@/types/botbuddy";
 export const SESSION_COOKIE_NAME = "botbuddy_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14; // 14 days
 const DEFAULT_WORKSPACE_EMAIL = "workspace@botbuddy.local";
+const WORKSPACE_CACHE_TTL_MS = 5 * 60_000;
+
+declare global {
+  var __botbuddyDefaultUserCache:
+    | { user: UserProfile; expiresAt: number }
+    | undefined;
+}
+
+export function invalidateDefaultWorkspaceCache(): void {
+  globalThis.__botbuddyDefaultUserCache = undefined;
+}
 
 function getJwtSecret(): Uint8Array {
   const secret = process.env.AUTH_SECRET;
@@ -60,6 +71,11 @@ export async function clearSessionCookie(): Promise<void> {
  * can open the chatbot directly, upload PDFs, and ask questions with zero login barrier.
  */
 export async function getOrCreateDefaultWorkspaceUser(): Promise<UserProfile> {
+  const cached = globalThis.__botbuddyDefaultUserCache;
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.user;
+  }
+
   const existing = await query<{
     id: string;
     email: string;
@@ -103,7 +119,7 @@ export async function getOrCreateDefaultWorkspaceUser(): Promise<UserProfile> {
     );
   }
 
-  return {
+  const profile: UserProfile = {
     id: row.id,
     email: row.email,
     fullName: row.full_name,
@@ -111,6 +127,11 @@ export async function getOrCreateDefaultWorkspaceUser(): Promise<UserProfile> {
     preferredTheme: row.preferred_theme || "dark",
     createdAt: row.created_at.toISOString(),
   };
+  globalThis.__botbuddyDefaultUserCache = {
+    user: profile,
+    expiresAt: Date.now() + WORKSPACE_CACHE_TTL_MS,
+  };
+  return profile;
 }
 
 export async function getSessionUser(): Promise<UserProfile | null> {
