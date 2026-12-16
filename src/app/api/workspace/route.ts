@@ -88,7 +88,7 @@ export async function GET(req: NextRequest) {
          JOIN botbuddy_banks b ON b.id = d.bank_id
          WHERE d.user_id = $1
          ORDER BY d.lifecycle_status = 'latest' DESC, d.version_number DESC, d.created_at DESC
-         LIMIT 80`,
+         LIMIT 150`,
         [auth.user.id]
       ),
       query<{
@@ -162,7 +162,7 @@ export async function GET(req: NextRequest) {
       fileHash: r.file_hash,
       fileSizeBytes: Number(r.file_size_bytes),
       mimeType: r.mime_type,
-      storageKey: r.storage_key,
+      storageKey: null,
       storageProvider: r.storage_provider,
       pageCount: r.page_count,
       processedPages: r.processed_pages,

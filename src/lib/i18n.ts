@@ -113,6 +113,29 @@ export interface UiCopy {
     unlockOwnerBtn: string;
     lockOwnerBtn: string;
     ownerActiveBadge: string;
+    tabMultiPdf: string;
+    tabMultiBoq: string;
+    dropMultipleHint: string;
+    dropMultipleBoqHint: string;
+    chooseMultiplePdfs: string;
+    chooseMultipleBoqs: string;
+    pendingQueueTitle: string;
+    startBatchUpload: string;
+    retryFailed: string;
+    clearFinished: string;
+    removeFromQueue: string;
+    filterTablePlaceholder: string;
+    viewDetails: string;
+    deletePdf: string;
+    deleteWarningActive: string;
+    colDocumentName: string;
+    colBank: string;
+    colDocType: string;
+    colEditionVersion: string;
+    colUploadDate: string;
+    colStatus: string;
+    colFileSize: string;
+    colActions: string;
   };
   assistant: {
     title: string;
@@ -314,6 +337,29 @@ export const UI_COPY: Record<Language, UiCopy> = {
       unlockOwnerBtn: "Unlock Owner Ingestion",
       lockOwnerBtn: "Lock Owner Mode",
       ownerActiveBadge: "Owner Ingestion Unlocked",
+      tabMultiPdf: "Multiple PDF Upload",
+      tabMultiBoq: "Multiple BOQ Upload",
+      dropMultipleHint: "Drag & drop multiple PDFs here or click to browse (manuals, specs, drawings, BOQs — up to 250 MB each)",
+      dropMultipleBoqHint: "Drag & drop multiple BOQ PDFs here (digital or scanned — extracts Item No, Description, Unit, Qty, Rate & Total)",
+      chooseMultiplePdfs: "Select Multiple PDF Files",
+      chooseMultipleBoqs: "Select Multiple BOQ PDFs",
+      pendingQueueTitle: "Pending Upload Queue",
+      startBatchUpload: "Upload All Pending Files",
+      retryFailed: "Retry Failed",
+      clearFinished: "Clear Completed",
+      removeFromQueue: "Remove",
+      filterTablePlaceholder: "Filter documents by name, filename, family, or edition...",
+      viewDetails: "Details",
+      deletePdf: "Delete PDF",
+      deleteWarningActive: "Cannot delete while this document is actively uploading or processing.",
+      colDocumentName: "Document Name",
+      colBank: "Bank",
+      colDocType: "Document Type",
+      colEditionVersion: "Edition / Version",
+      colUploadDate: "Upload Date",
+      colStatus: "Status",
+      colFileSize: "File Size",
+      colActions: "Actions",
     },
     assistant: {
       title: "AI Document Assistant",
@@ -518,6 +564,29 @@ export const UI_COPY: Record<Language, UiCopy> = {
       unlockOwnerBtn: "Owner Ingestion Unlock Karein",
       lockOwnerBtn: "Owner Mode Band Karein",
       ownerActiveBadge: "Owner Ingestion Active Hai",
+      tabMultiPdf: "Multiple PDF Upload",
+      tabMultiBoq: "Multiple BOQ Upload",
+      dropMultipleHint: "Ek saath kayi PDFs drag & drop karein ya click karke select karein (manuals, specs, drawings, BOQs — har file 250 MB tak)",
+      dropMultipleBoqHint: "Ek saath kayi BOQ PDFs drag & drop karein (digital ya scanned — Item No, Description, Unit, Qty, Rate aur Total extract hoga)",
+      chooseMultiplePdfs: "Ek Saath Kayi PDF Files Select Karein",
+      chooseMultipleBoqs: "Ek Saath Kayi BOQ PDFs Select Karein",
+      pendingQueueTitle: "Upload Queue (Pending Files)",
+      startBatchUpload: "Tamam Pending Files Upload Karein",
+      retryFailed: "Failed Dobara Try Karein",
+      clearFinished: "Completed Hatayein",
+      removeFromQueue: "Hatayein",
+      filterTablePlaceholder: "Document naam, filename, family ya edition se filter karein...",
+      viewDetails: "Details",
+      deletePdf: "Delete PDF",
+      deleteWarningActive: "Jab tak document upload ya process ho raha hai, delete nahi ho sakta.",
+      colDocumentName: "Document Name",
+      colBank: "Bank",
+      colDocType: "Document Type",
+      colEditionVersion: "Edition / Version",
+      colUploadDate: "Upload Date",
+      colStatus: "Status",
+      colFileSize: "File Size",
+      colActions: "Actions",
     },
     assistant: {
       title: "AI Document Assistant",

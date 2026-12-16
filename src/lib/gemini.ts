@@ -506,9 +506,9 @@ function buildRagPromptPayload(input: RagGenerationInput) {
 - Explicitly highlight what changed, what was added/removed, and which exact edition & PDF page supports each statement.`;
   } else if (input.mode === "compare_boq_manual") {
     isolationRule = `BOQ vs BANK MANUAL COMPARISON MODE (${input.primaryBankName}):
-- You are comparing a BOQ (Bill of Quantities: ${input.primaryDocLabel || "Selected BOQ"}) against the corresponding official Bank Manual (${input.compareDocLabel || "Selected Manual"}).
-- Clearly separate BOQ items (item number, description, unit, quantity, rate, total, PDF page) from official Bank Manual specifications (material/design requirement, edition, PDF page).
-- Highlight matches, discrepancies, spec deviations, or missing BOQ/manual details without EVER inventing missing quantities, rates, or specifications.`;
+- You are comparing one or more selected BOQ document(s) (${input.primaryDocLabel || "Selected BOQ(s)"}) against the corresponding official Bank Manual (${input.compareDocLabel || "Selected Manual"}).
+- If multiple BOQ documents are selected, examine ALL of them and clearly label every item with its exact BOQ document title, edition, item number, description, unit, quantity, rate, total, and PDF page. Never merge items from two different BOQs without naming which BOQ each item came from.
+- Highlight matches, discrepancies, spec deviations, cross-BOQ overlaps/differences, or missing BOQ/manual details without EVER inventing missing quantities, rates, or specifications.`;
   } else if (input.mode === "latest_version") {
     isolationRule = `STRICT LATEST-VERSION MODE (${input.primaryBankName}):
 - Active bank: "${input.primaryBankName}" — ONLY Latest Approved Editions are in scope (archived older editions are strictly excluded).

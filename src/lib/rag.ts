@@ -155,6 +155,7 @@ async function retrieveForScope(params: {
   userId: string;
   bankId: string;
   documentId?: string | null;
+  documentIds?: string[] | null;
   latestOnly?: boolean;
   categoryFilter?: string | null;
   question: string;
@@ -172,7 +173,10 @@ async function retrieveForScope(params: {
   ];
   const baseParams: unknown[] = [params.userId, params.bankId];
 
-  if (params.documentId) {
+  if (params.documentIds && params.documentIds.length > 0) {
+    baseParams.push(params.documentIds);
+    scopeClauses.push(`c.document_id = ANY($${baseParams.length}::uuid[])`);
+  } else if (params.documentId) {
     baseParams.push(params.documentId);
     scopeClauses.push(`c.document_id = $${baseParams.length}`);
   } else if (params.latestOnly) {
@@ -408,7 +412,7 @@ export async function retrieveBoqItemsForScope(params: {
   question: string;
   limit?: number;
 }): Promise<BoqItemRecord[]> {
-  const limit = Math.min(40, Math.max(5, params.limit ?? 30));
+  const limit = Math.min(80, Math.max(5, params.limit ?? 30));
   const where: string[] = [
     "i.user_id = $1",
     "i.bank_id = $2",
@@ -535,6 +539,7 @@ export async function retrieveEvidenceForChat(params: {
   bankId: string;
   compareBankId?: string | null;
   documentId?: string | null;
+  documentIds?: string[] | null;
   compareDocumentId?: string | null;
   categoryFilter?: string | null;
   question: string;
@@ -565,8 +570,58 @@ export async function retrieveEvidenceForChat(params: {
     return { passages: [...bankA, ...bankB], boqItems: [] };
   }
 
+  const resolvedPrimaryIds =
+    params.documentIds && params.documentIds.length > 0
+      ? Array.from(new Set(params.documentIds))
+      : params.documentId
+      ? [params.documentId]
+      : [];
+
   if (
-    (params.mode === "compare_documents" || params.mode === "compare_boq_manual") &&
+    params.mode === "compare_boq_manual" &&
+    resolvedPrimaryIds.length > 0 &&
+    params.compareDocumentId
+  ) {
+    // Retrieve from ALL selected BOQs (evenly balanced so every selected BOQ gets represented)
+    // plus the target manual and all structured BOQ items across the selection!
+    const perBoqLimit = Math.max(3, Math.ceil(10 / resolvedPrimaryIds.length));
+    const [perBoqPassages, manualPassages, boqItems] = await Promise.all([
+      Promise.all(
+        resolvedPrimaryIds.map((boqId) =>
+          retrieveForScope({
+            userId: params.userId,
+            bankId: params.bankId,
+            documentId: boqId,
+            question: params.question,
+            vectorLiteralPromise,
+            limit: perBoqLimit,
+          })
+        )
+      ),
+      retrieveForScope({
+        userId: params.userId,
+        bankId: params.bankId,
+        documentId: params.compareDocumentId,
+        question: params.question,
+        vectorLiteralPromise,
+        limit: 6,
+      }),
+      retrieveBoqItemsForScope({
+        userId: params.userId,
+        bankId: params.bankId,
+        documentIds: [...resolvedPrimaryIds, params.compareDocumentId],
+        question: params.question,
+        limit: Math.min(80, Math.max(35, resolvedPrimaryIds.length * 25)),
+      }),
+    ]);
+    return {
+      passages: [...perBoqPassages.flat(), ...manualPassages],
+      boqItems,
+    };
+  }
+
+  if (
+    params.mode === "compare_documents" &&
     params.documentId &&
     params.compareDocumentId
   ) {

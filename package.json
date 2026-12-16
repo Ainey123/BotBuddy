@@ -14,7 +14,9 @@
     "db:backfill-previews": "tsx scripts/backfill-page-previews.ts",
     "ingest": "tsx scripts/ingest-document.ts",
     "bench": "tsx scripts/benchmark.ts",
-    "test:rag": "tsx scripts/e2e-test.ts"
+    "test:rag": "tsx scripts/e2e-test.ts",
+    "test:v2": "tsx scripts/test-v2-features.ts",
+    "test:v3": "tsx scripts/test-v3-batch-delete.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

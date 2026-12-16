@@ -4,7 +4,7 @@ const BOQ_HEADER_RE =
   /\b(?:bill\s+of\s+quantit(?:y|ies)|b\.?o\.?q\.?|schedule\s+of\s+quantit(?:y|ies)|qty\.?\s+unit|unit\s+qty|rate\s+amount|item\s*no\.?\s+description)\b/i;
 
 const UNIT_PATTERN =
-  "(?:Sq\\.?\\s*ft|Sft|Sq\\.?\\s*m|Sqm|Rft|R\\.?\\s*ft|Rm|Cu\\.?\\s*ft|Cft|Cu\\.?\\s*m|Cum|Nos\\.?|No\\.?|Each|Ea|Job|Jobs|Lot|Lots|Kg|Kgs|Ton|Tons|MT|Mtr|Mtrs|Meter|Meters|Set|Sets|Pair|Pairs|Pcs|Pc|Point|Points|Pts|L\\.?\\s*S\\.?|Lump\\s*Sum|Day|Days|Hr|Hrs|Bag|Bags|Box|Boxes|Roll|Rolls|Sheet|Sheets|Panel|Panels|Unit|Units)";
+  "(?:Sq\\.?\\s*ft|Sft|Sq\\.?\\s*m|Sqm|Sq\\.?\\s*yd|Syd|Rft|R\\.?\\s*ft|Rm|R\\.?\\s*m|Cu\\.?\\s*ft|Cft|Cu\\.?\\s*m|Cum|Cu\\.?\\s*yd|Nos\\.?|No\\.?|Each|Ea|Job|Jobs|Lot|Lots|Kg|Kgs|Ton|Tons|MT|Mtr|Mtrs|Meter|Meters|M|Ft|Feet|Inch|Inches|Ltr|Ltrs|Litre|Litres|Liter|Liters|Gal|Gallon|Gallons|Set|Sets|Pair|Pairs|Pcs|Pc|Point|Points|Pts|Coil|Coils|Drum|Drums|Length|Lengths|Bundle|Bundles|Pack|Packs|Carton|Cartons|Can|Cans|Tin|Tins|L\\.?\\s*S\\.?|Lump\\s*Sum|Day|Days|Hr|Hrs|Month|Months|Bag|Bags|Box|Boxes|Roll|Rolls|Sheet|Sheets|Panel|Panels|Board|Boards|Fixture|Fixtures|Circuit|Circuits|Port|Ports|Rack|Racks|Way|Ways|TR|KW|KVA|Unit|Units)";
 
 const NUMBER_TOKEN = "(?:PKR|Rs\\.?|\\$)?\\s*(\\d{1,3}(?:,\\d{3})*(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)";
 
@@ -89,7 +89,18 @@ export function extractBoqItemsFromText(
         .split("|")
         .map((c) => c.trim());
       if (cells.length >= 4) {
-        const unitIdx = cells.findIndex((c) => unitRegex.test(c));
+        let unitIdx = cells.findIndex((c) => unitRegex.test(c));
+        // Fallback for standard 6-column pipe rows: Item | Description | Unit | Qty | Rate | Total
+        if (
+          unitIdx < 1 &&
+          cells.length >= 6 &&
+          /^[A-Za-z./\s]{1,14}$/.test(cells[2]) &&
+          (parseNumericToken(cells[3]) !== null ||
+            parseNumericToken(cells[4]) !== null ||
+            parseNumericToken(cells[5]) !== null)
+        ) {
+          unitIdx = 2;
+        }
         if (unitIdx >= 1) {
           const itemNo = unitIdx >= 2 ? cells[0] || null : null;
           const desc =

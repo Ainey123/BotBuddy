@@ -61,6 +61,10 @@ function getRagLru(): MemoryLru<CachedRagResult> {
   return globalThis.__botbuddyRagLru;
 }
 
+export function clearRagMemoryCache(): void {
+  globalThis.__botbuddyRagLru = new MemoryLru<CachedRagResult>(200);
+}
+
 export function normalizeQueryKey(text: string): string {
   return text.toLowerCase().replace(/\s+/g, " ").trim();
 }
@@ -163,6 +167,7 @@ export function buildRagCacheKey(params: {
   bankId: string;
   compareBankId?: string | null;
   documentId?: string | null;
+  documentIds?: string[] | null;
   compareDocumentId?: string | null;
   categoryFilter?: string | null;
   language: Language;
@@ -170,12 +175,17 @@ export function buildRagCacheKey(params: {
   scopeVersion: string;
   historyContextKey?: string;
 }): string {
+  const sortedDocIds =
+    params.documentIds && params.documentIds.length > 0
+      ? [...params.documentIds].sort().join(",")
+      : "-";
   const payload = [
     params.userId,
     params.mode,
     params.bankId,
     params.compareBankId || "-",
     params.documentId || "-",
+    sortedDocIds,
     params.compareDocumentId || "-",
     params.categoryFilter || "all",
     params.language,

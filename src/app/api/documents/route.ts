@@ -206,7 +206,7 @@ export async function GET(req: NextRequest) {
         fileHash: r.file_hash,
         fileSizeBytes: Number(r.file_size_bytes),
         mimeType: r.mime_type,
-        storageKey: r.storage_key,
+        storageKey: null,
         storageProvider: r.storage_provider,
         pageCount: r.page_count,
         processedPages: r.processed_pages,

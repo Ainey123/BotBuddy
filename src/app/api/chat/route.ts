@@ -24,6 +24,7 @@ const chatSchema = z.object({
   bankId: z.string().uuid(),
   compareBankId: z.string().uuid().optional().nullable(),
   documentId: z.string().uuid().optional().nullable(),
+  documentIds: z.array(z.string().uuid()).max(20).optional().nullable(),
   compareDocumentId: z.string().uuid().optional().nullable(),
   categoryFilter: z.string().max(40).optional().nullable(),
   mode: z
@@ -231,6 +232,7 @@ export async function POST(req: NextRequest) {
       bankId: data.bankId,
       compareBankId: data.compareBankId,
       documentId: data.documentId,
+      documentIds: data.documentIds,
       compareDocumentId: data.compareDocumentId,
       categoryFilter: data.categoryFilter,
       language: data.language,
@@ -337,8 +339,14 @@ export async function POST(req: NextRequest) {
     }
 
     // Retrieve evidence + structured BOQ items with parallel hybrid RAG
-    const docLabelIds = [data.documentId, data.compareDocumentId].filter(
-      (x): x is string => Boolean(x)
+    const primaryIds =
+      data.documentIds && data.documentIds.length > 0
+        ? Array.from(new Set(data.documentIds))
+        : data.documentId
+        ? [data.documentId]
+        : [];
+    const docLabelIds = Array.from(
+      new Set([...primaryIds, data.compareDocumentId].filter((x): x is string => Boolean(x)))
     );
     const [{ passages, boqItems }, docLabelsRes] = await Promise.all([
       retrieveEvidenceForChat({
@@ -347,6 +355,7 @@ export async function POST(req: NextRequest) {
         bankId: data.bankId,
         compareBankId: data.compareBankId,
         documentId: data.documentId,
+        documentIds: primaryIds.length > 0 ? primaryIds : null,
         compareDocumentId: data.compareDocumentId,
         categoryFilter: data.categoryFilter,
         question: retrievalQuery,
@@ -384,13 +393,21 @@ export async function POST(req: NextRequest) {
       (a, b) => b.score - a.score
     );
 
+    const primaryDocLabel =
+      primaryIds.length > 1
+        ? primaryIds
+            .map((id) => formatDocLbl(id))
+            .filter((x): x is string => Boolean(x))
+            .join("; ")
+        : formatDocLbl(data.documentId);
+
     const ragInput = {
       question: data.question,
       language: data.language,
       mode: data.mode,
       primaryBankName: primaryBank.name,
       compareBankName,
-      primaryDocLabel: formatDocLbl(data.documentId),
+      primaryDocLabel,
       compareDocLabel: formatDocLbl(data.compareDocumentId),
       evidence: passages.map((p) => ({
         citation: p.citation,

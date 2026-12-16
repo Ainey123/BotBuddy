@@ -125,6 +125,11 @@ export function AssistantView({
   const [selectedDocId, setSelectedDocId] = useState<string>(
     activeConversation?.documentId || ""
   );
+  const [selectedBoqIds, setSelectedBoqIds] = useState<string[]>(
+    activeConversation?.mode === "compare_boq_manual" && activeConversation.documentId
+      ? [activeConversation.documentId]
+      : []
+  );
   const [compareDocId, setCompareDocId] = useState<string>(
     activeConversation?.compareDocumentId || ""
   );
@@ -204,10 +209,19 @@ export function AssistantView({
     return bankDocs[0]?.id || "";
   }, [mode, selectedDocId, bankDocs, bankBoqDocs]);
 
+  const effectiveSelectedBoqIds = useMemo(() => {
+    const pool = bankBoqDocs.length > 0 ? bankBoqDocs : bankDocs;
+    const valid = selectedBoqIds.filter((id) => pool.some((d) => d.id === id));
+    if (valid.length > 0) return valid;
+    if (bankBoqDocs.length > 0) return bankBoqDocs.slice(0, 1).map((d) => d.id);
+    return pool.slice(0, 1).map((d) => d.id);
+  }, [selectedBoqIds, bankBoqDocs, bankDocs]);
+
   const effectiveCompareDocId = useMemo(() => {
     if (mode === "compare_boq_manual") {
+      const selectedSet = new Set(effectiveSelectedBoqIds);
       const pool = (bankManualDocs.length > 0 ? bankManualDocs : bankDocs).filter(
-        (d) => d.id !== effectiveDocId
+        (d) => !selectedSet.has(d.id)
       );
       if (compareDocId && pool.some((d) => d.id === compareDocId)) {
         return compareDocId;
@@ -222,7 +236,7 @@ export function AssistantView({
       return compareDocId;
     }
     return bankDocs.find((d) => d.id !== effectiveDocId)?.id || "";
-  }, [mode, compareDocId, effectiveDocId, bankDocs, bankManualDocs]);
+  }, [mode, compareDocId, effectiveDocId, effectiveSelectedBoqIds, bankDocs, bankManualDocs]);
 
   const effectiveCompareBankId = useMemo(() => {
     if (compareBankId && otherBanks.some((b) => b.id === compareBankId)) {
@@ -458,14 +472,16 @@ export function AssistantView({
       return;
     }
     if (
-      (mode === "compare_documents" || mode === "compare_boq_manual") &&
-      (!effectiveDocId || !effectiveCompareDocId)
+      mode === "compare_boq_manual" &&
+      (effectiveSelectedBoqIds.length === 0 || !effectiveCompareDocId)
     ) {
       setError(
-        mode === "compare_boq_manual"
-          ? "This bank needs both a BOQ document and a Bank Manual/Spec uploaded to compare."
-          : "This bank needs at least two uploaded editions/documents to compare."
+        "Select at least one BOQ document and one Bank Manual/Spec under this bank to compare."
       );
+      return;
+    }
+    if (mode === "compare_documents" && (!effectiveDocId || !effectiveCompareDocId)) {
+      setError("This bank needs at least two uploaded editions/documents to compare.");
       return;
     }
 
@@ -512,10 +528,14 @@ export function AssistantView({
           bankId: currentBankId,
           compareBankId: mode === "compare_banks" ? effectiveCompareBankId : null,
           documentId:
-            mode === "single_document" ||
-            mode === "compare_documents" ||
             mode === "compare_boq_manual"
+              ? effectiveSelectedBoqIds[0] || null
+              : mode === "single_document" || mode === "compare_documents"
               ? effectiveDocId || null
+              : null,
+          documentIds:
+            mode === "compare_boq_manual" && effectiveSelectedBoqIds.length > 0
+              ? effectiveSelectedBoqIds
               : null,
           compareDocumentId:
             mode === "compare_documents" || mode === "compare_boq_manual"
@@ -1011,46 +1031,96 @@ export function AssistantView({
             </div>
           )}
 
-          {mode === "compare_boq_manual" && (
-            <>
-              <div>
-                <select
-                  value={effectiveDocId}
-                  onChange={(e) => setSelectedDocId(e.target.value)}
-                  className="w-full rounded-xl border border-amber-500/40 bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-amber-500"
-                >
-                  {(bankBoqDocs.length > 0 ? bankBoqDocs : bankDocs).length === 0 && (
-                    <option value="">No BOQ uploaded in bank</option>
+          {mode === "compare_boq_manual" && (() => {
+            const boqPool = bankBoqDocs.length > 0 ? bankBoqDocs : bankDocs;
+            const selectedSet = new Set(effectiveSelectedBoqIds);
+            const manualPool = (bankManualDocs.length > 0 ? bankManualDocs : bankDocs).filter(
+              (d) => !selectedSet.has(d.id)
+            );
+            return (
+              <>
+                <div className="sm:col-span-2 lg:col-span-2 rounded-xl border border-amber-500/40 bg-[var(--bg-surface)] px-2.5 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-amber-700 dark:text-amber-300">
+                      BOQ Documents ({effectiveSelectedBoqIds.length} selected — multi-select enabled)
+                    </span>
+                    {boqPool.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (effectiveSelectedBoqIds.length === boqPool.length) {
+                            setSelectedBoqIds([boqPool[0].id]);
+                          } else {
+                            setSelectedBoqIds(boqPool.map((d) => d.id));
+                          }
+                        }}
+                        className="text-[10px] font-semibold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+                      >
+                        {effectiveSelectedBoqIds.length === boqPool.length
+                          ? "Select first only"
+                          : `Select all ${boqPool.length}`}
+                      </button>
+                    )}
+                  </div>
+                  {boqPool.length === 0 ? (
+                    <div className="text-[11px] text-[var(--text-secondary)]">
+                      No BOQ PDFs uploaded under this bank yet.
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                      {boqPool.map((d) => {
+                        const checked = selectedSet.has(d.id);
+                        return (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedBoqIds((prev) => {
+                                const base =
+                                  prev.length > 0 ? prev : effectiveSelectedBoqIds;
+                                if (base.includes(d.id)) {
+                                  const next = base.filter((x) => x !== d.id);
+                                  return next.length > 0 ? next : [d.id];
+                                }
+                                return [...base, d.id];
+                              });
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                              checked
+                                ? "border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200 font-semibold"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {checked && <Check className="h-3 w-3 shrink-0" />}
+                            <span className="truncate max-w-[200px]">
+                              {d.title} (v{d.versionNumber})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
-                  {(bankBoqDocs.length > 0 ? bankBoqDocs : bankDocs).map((d) => (
-                    <option key={d.id} value={d.id}>
-                      BOQ: {formatDocOptionLabel(d)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <select
-                  value={effectiveCompareDocId}
-                  onChange={(e) => setCompareDocId(e.target.value)}
-                  className="w-full rounded-xl border border-teal-500/40 bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-teal-500"
-                >
-                  {(bankManualDocs.length > 0 ? bankManualDocs : bankDocs).filter(
-                    (d) => d.id !== effectiveDocId
-                  ).length === 0 && (
-                    <option value="">Need a Bank Manual / Spec to compare</option>
-                  )}
-                  {(bankManualDocs.length > 0 ? bankManualDocs : bankDocs)
-                    .filter((d) => d.id !== effectiveDocId)
-                    .map((d) => (
+                </div>
+
+                <div className="sm:col-span-2 lg:col-span-3">
+                  <select
+                    value={effectiveCompareDocId}
+                    onChange={(e) => setCompareDocId(e.target.value)}
+                    className="w-full rounded-xl border border-teal-500/40 bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-teal-500"
+                  >
+                    {manualPool.length === 0 && (
+                      <option value="">Need a Bank Manual / Spec to compare</option>
+                    )}
+                    {manualPool.map((d) => (
                       <option key={d.id} value={d.id}>
-                        Manual: {formatDocOptionLabel(d)}
+                        Compare Against Manual: {formatDocOptionLabel(d)}
                       </option>
                     ))}
-                </select>
-              </div>
-            </>
-          )}
+                  </select>
+                </div>
+              </>
+            );
+          })()}
 
           {mode === "compare_banks" && (
             <div>

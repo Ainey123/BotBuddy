@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   Archive,
   CheckCircle2,
@@ -9,20 +10,27 @@ import {
   FileSearch,
   FileText,
   FileUp,
+  Info,
   KeyRound,
   Layers,
   Loader2,
   Lock,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
   Table2,
   Trash2,
   Unlock,
+  X,
 } from "lucide-react";
+import { DocumentDetailsModal } from "@/components/DocumentDetailsModal";
 import { UI_COPY } from "@/lib/i18n";
+import { computeFileSha256 } from "@/lib/pdf-client";
 import {
+  DuplicateDocumentError,
   formatBytes,
   inferPdfMetadata,
   uploadAndIndexPdf,
@@ -55,20 +63,116 @@ interface DocumentsViewProps {
   }) => void;
 }
 
-interface UploadProgressState {
-  active: boolean;
+type UploadTab = "multi_pdf" | "multi_boq";
+type QueueItemStatus = "pending" | "checking" | "uploading" | "success" | "duplicate" | "failed";
+
+interface QueuedUploadItem {
+  id: string;
+  file: File;
+  fileSignature: string;
+  fileHash: string | null;
+  bankId: string;
+  category: DocumentCategory;
+  title: string;
+  documentFamily: string;
+  edition: string;
+  versionNumber: string;
+  publicationDate: string;
+  lifecycleStatus: DocumentLifecycleStatus;
+  enableAutoVision: boolean;
+  status: QueueItemStatus;
+  progressPercent: number;
   stage: string;
-  percent: number;
-  pagesDone: number;
-  totalPages: number;
-  ocrPages: number;
-  chunksCreated: number;
+  resultSummary: string | null;
+  errorMessage: string | null;
 }
 
-function getCategoryLabel(cat: DocumentCategory, lang: Language): string {
-  const found = DOCUMENT_CATEGORIES.find((c) => c.value === cat);
-  if (!found) return cat;
-  return lang === "ur" ? found.labelUr : found.labelEn;
+interface NextEditionPreset {
+  bankId: string;
+  documentFamily: string;
+  category: DocumentCategory;
+  versionNumber: string;
+  edition: string;
+}
+
+interface ActionBanner {
+  kind: "success" | "warning" | "error";
+  text: string;
+}
+
+const MAX_FILE_SIZE_BYTES = 260 * 1024 * 1024;
+const PREFLIGHT_HASH_MAX_BYTES = 160 * 1024 * 1024;
+
+function getShortCategoryLabel(cat: DocumentCategory): string {
+  switch (cat) {
+    case "boq":
+      return "BOQ";
+    case "architectural_manual":
+      return "Architectural Manual";
+    case "technical_spec":
+      return "Technical Specifications";
+    case "material_spec":
+      return "Material Specifications";
+    case "electrical_manual":
+      return "Electrical / MEP";
+    case "furniture_spec":
+      return "Furniture Specs";
+    case "construction_drawing":
+      return "Construction Drawings";
+    default:
+      return "Other Documents";
+  }
+}
+
+function inferCategoryFromFilename(filename: string, defaultCategory: DocumentCategory): DocumentCategory {
+  if (/\bboq\b|bill\s*[-_ ]*of\s*[-_ ]*quantit|schedule\s*[-_ ]*of\s*[-_ ]*rate/i.test(filename)) {
+    return "boq";
+  }
+  if (/electrical|\bmep\b|\bhvac\b|plumbing|lighting/i.test(filename)) {
+    return "electrical_manual";
+  }
+  if (/furniture|joinery|millwork|counter/i.test(filename)) {
+    return "furniture_spec";
+  }
+  if (/material|finish(?:es)?|swatch/i.test(filename)) {
+    return "material_spec";
+  }
+  if (/technical\s*[-_ ]*spec|\bspec(?:ification)?s?\b/i.test(filename)) {
+    return "technical_spec";
+  }
+  if (/drawing|layout|floor\s*[-_ ]*plan|elevation|\bcad\b|\brcp\b/i.test(filename)) {
+    return "construction_drawing";
+  }
+  if (/manual|guideline|standard|design/i.test(filename)) {
+    return "architectural_manual";
+  }
+  return defaultCategory;
+}
+
+function cleanFamilyFromTitle(title: string): string {
+  return (
+    title
+      .replace(
+        /\b(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|\d+th)\s+edition\b/gi,
+        ""
+      )
+      .replace(/\b(?:v|ver|version|rev|revision|edition)\s*\.?\s*\d+(?:\.\d+)?\b/gi, "")
+      .replace(/\b(19|20)\d{2}\b/g, "")
+      .replace(/[-–—_()]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || title.trim()
+  );
+}
+
+function isDocumentActivelyProcessing(doc: DocumentRecord): boolean {
+  return doc.status === "uploading" || doc.status === "queued" || doc.status === "processing";
+}
+
+function makeClientId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `q-${Math.random().toString(36).slice(2)}-${String(performance.now()).replace(".", "")}`;
 }
 
 export function DocumentsView({
@@ -83,48 +187,34 @@ export function DocumentsView({
   onOpenViewer,
 }: DocumentsViewProps) {
   const t = UI_COPY[language].documents;
+  const multiFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Owner Ingestion Key unlock state (discreet collapsible control for owner only)
+  // Owner Ingestion Key unlock state
   const [showOwnerBox, setShowOwnerBox] = useState(false);
   const [ownerKeyInput, setOwnerKeyInput] = useState("");
   const [ownerAuthLoading, setOwnerAuthLoading] = useState(false);
   const [ownerAuthError, setOwnerAuthError] = useState<string | null>(null);
 
-  // Upload form state (Owner-only)
-  const [selectedBankId, setSelectedBankId] = useState(
-    initialBankId || banks[0]?.id || ""
-  );
-  const [category, setCategory] = useState<DocumentCategory>("architectural_manual");
-  const [documentFamily, setDocumentFamily] = useState("");
-  const [title, setTitle] = useState("");
-  const [edition, setEdition] = useState("Second Edition 2025");
-  const [versionNumber, setVersionNumber] = useState("1");
-  const [publicationDate, setPublicationDate] = useState(
-    new Date().toISOString().slice(0, 10)
-  );
-  const [lifecycleStatus, setLifecycleStatus] =
+  // Batch upload workspace state (Owner-only)
+  const [uploadTab, setUploadTab] = useState<UploadTab>("multi_pdf");
+  const [defaultBankId, setDefaultBankId] = useState(initialBankId || banks[0]?.id || "");
+  const [defaultLifecycle, setDefaultLifecycle] =
     useState<DocumentLifecycleStatus>("latest");
-  const [enableAutoVision, setEnableAutoVision] = useState(true);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [defaultAutoVision, setDefaultAutoVision] = useState(true);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [queue, setQueue] = useState<QueuedUploadItem[]>([]);
+  const [isBatchRunning, setIsBatchRunning] = useState(false);
+  const [checkingDuplicates, setCheckingDuplicates] = useState(false);
+  const [nextEditionPreset, setNextEditionPreset] = useState<NextEditionPreset | null>(null);
+  const [actionBanner, setActionBanner] = useState<ActionBanner | null>(null);
 
-  const [progress, setProgress] = useState<UploadProgressState>({
-    active: false,
-    stage: "",
-    percent: 0,
-    pagesDone: 0,
-    totalPages: 0,
-    ocrPages: 0,
-    chunksCreated: 0,
-  });
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
-
-  // Library Filters
+  // Document management table filters
+  const [tableQuery, setTableQuery] = useState("");
   const [filterBankId, setFilterBankId] = useState(initialBankId || "all");
   const [filterCategory, setFilterCategory] = useState<string>("all");
   const [filterLifecycle, setFilterLifecycle] = useState<string>("all");
 
-  // Document-level & content search
+  // Full-text "Search Inside Documents" state
   const [searchQuery, setSearchQuery] = useState("");
   const [searchPageNumber, setSearchPageNumber] = useState("");
   const [searchSection, setSearchSection] = useState("");
@@ -132,36 +222,92 @@ export function DocumentsView({
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<PageSearchResult[] | null>(null);
 
-  // Owner management actions
+  // Modals & row action states
+  const [detailsDocId, setDetailsDocId] = useState<string | null>(null);
   const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<DocumentRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [reindexingId, setReindexingId] = useState<string | null>(null);
   const [updatingLifecycleId, setUpdatingLifecycleId] = useState<string | null>(null);
 
-  const activeBankId = selectedBankId || banks[0]?.id || "";
+  const effectiveDefaultBankId = useMemo(() => {
+    if (defaultBankId && banks.some((b) => b.id === defaultBankId)) return defaultBankId;
+    return banks[0]?.id || "";
+  }, [defaultBankId, banks]);
 
-  const existingFamiliesForBank = useMemo(() => {
-    const map = new Map<string, number>();
+  const existingFamiliesByBank = useMemo(() => {
+    const byBank = new Map<string, Array<{ family: string; maxVersion: number }>>();
     for (const d of documents) {
-      if (d.bankId !== activeBankId) continue;
+      if (d.status === "failed") continue;
+      const list = byBank.get(d.bankId) || [];
       const fam = (d.documentFamily || d.title).trim();
-      const prev = map.get(fam) || 0;
-      map.set(fam, Math.max(prev, d.versionNumber || 1));
+      const existing = list.find((x) => x.family.toLowerCase() === fam.toLowerCase());
+      if (existing) {
+        existing.maxVersion = Math.max(existing.maxVersion, d.versionNumber || 1);
+      } else {
+        list.push({ family: fam, maxVersion: d.versionNumber || 1 });
+      }
+      byBank.set(d.bankId, list);
     }
-    return Array.from(map.entries()).map(([family, maxVersion]) => ({
-      family,
-      maxVersion,
-    }));
-  }, [documents, activeBankId]);
+    return byBank;
+  }, [documents]);
+
+  const allFamiliesList = useMemo(() => {
+    const set = new Set<string>();
+    for (const list of existingFamiliesByBank.values()) {
+      for (const item of list) set.add(item.family);
+    }
+    return Array.from(set).sort();
+  }, [existingFamiliesByBank]);
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: 0 };
+    for (const d of documents) {
+      if (filterBankId !== "all" && d.bankId !== filterBankId) continue;
+      if (filterLifecycle !== "all" && d.lifecycleStatus !== filterLifecycle) continue;
+      counts.all = (counts.all || 0) + 1;
+      counts[d.category] = (counts[d.category] || 0) + 1;
+    }
+    return counts;
+  }, [documents, filterBankId, filterLifecycle]);
 
   const filteredDocuments = useMemo(() => {
+    const q = tableQuery.trim().toLowerCase();
     return documents.filter((d) => {
       if (filterBankId !== "all" && d.bankId !== filterBankId) return false;
       if (filterCategory !== "all" && d.category !== filterCategory) return false;
       if (filterLifecycle !== "all" && d.lifecycleStatus !== filterLifecycle) return false;
+      if (q) {
+        const haystack = [
+          d.title,
+          d.originalFilename,
+          d.documentFamily,
+          d.edition,
+          d.bankName || "",
+          getShortCategoryLabel(d.category),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
       return true;
     });
-  }, [documents, filterBankId, filterCategory, filterLifecycle]);
+  }, [documents, filterBankId, filterCategory, filterLifecycle, tableQuery]);
+
+  const queueStats = useMemo(() => {
+    let pending = 0;
+    let uploading = 0;
+    let success = 0;
+    let duplicate = 0;
+    let failed = 0;
+    for (const item of queue) {
+      if (item.status === "pending" || item.status === "checking") pending++;
+      else if (item.status === "uploading") uploading++;
+      else if (item.status === "success") success++;
+      else if (item.status === "duplicate") duplicate++;
+      else if (item.status === "failed") failed++;
+    }
+    return { total: queue.length, pending, uploading, success, duplicate, failed };
+  }, [queue]);
 
   async function handleUnlockOwner(e: React.FormEvent) {
     e.preventDefault();
@@ -193,119 +339,364 @@ export function DocumentsView({
     setOwnerAuthLoading(true);
     try {
       await fetch("/api/owner/session", { method: "DELETE" });
+      setQueue([]);
       await onOwnerChanged(false);
     } finally {
       setOwnerAuthLoading(false);
     }
   }
 
-  function handleFilePicked(file: File | null) {
-    setUploadError(null);
-    setUploadSuccess(null);
-    if (!file) {
-      setSelectedFile(null);
-      return;
-    }
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      setUploadError("Only PDF (.pdf) documents are supported.");
-      return;
-    }
-    if (file.size > 260 * 1024 * 1024) {
-      setUploadError("Maximum supported PDF size is 260 MB.");
-      return;
-    }
-    setSelectedFile(file);
-    const inferred = inferPdfMetadata(file.name);
-    if (!title.trim()) setTitle(inferred.title);
-    if (!documentFamily.trim()) {
-      const cleanFam = inferred.title
-        .replace(
-          /\b(?:first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|\d+th)\s+edition\b/gi,
-          ""
-        )
-        .replace(/\b20\d{2}\b/g, "")
-        .replace(/\s{2,}/g, " ")
-        .trim();
-      setDocumentFamily(cleanFam || inferred.title);
-    }
-    setEdition(inferred.edition);
-    if (/\bboq\b|bill\s+of\s+quantit/i.test(file.name)) {
-      setCategory("boq");
-    } else if (/electrical|mep|hvac/i.test(file.name)) {
-      setCategory("electrical_manual");
-    } else if (/furniture/i.test(file.name)) {
-      setCategory("furniture_spec");
-    } else if (/material/i.test(file.name)) {
-      setCategory("material_spec");
-    } else if (/drawing|layout|plan/i.test(file.name)) {
-      setCategory("construction_drawing");
+  async function runPreflightDuplicateCheck(itemsToCheck: QueuedUploadItem[]) {
+    if (itemsToCheck.length === 0) return;
+    setCheckingDuplicates(true);
+    try {
+      const hashedPairs: Array<{ clientId: string; bankId: string; fileHash: string }> = [];
+      for (const item of itemsToCheck) {
+        if (item.file.size > PREFLIGHT_HASH_MAX_BYTES) continue;
+        try {
+          const hash = item.fileHash || (await computeFileSha256(item.file));
+          hashedPairs.push({ clientId: item.id, bankId: item.bankId, fileHash: hash });
+        } catch {
+          // Will still compute hash and check server-side during upload
+        }
+      }
+      if (hashedPairs.length === 0) return;
+
+      const hashById = new Map(hashedPairs.map((h) => [h.clientId, h.fileHash]));
+      const res = await fetch("/api/documents/check-duplicates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items: hashedPairs }),
+      });
+      const data = res.ok
+        ? ((await res.json()) as {
+            duplicates?: Record<
+              string,
+              { title: string; edition: string; versionNumber: number; bankName: string }
+            >;
+          })
+        : { duplicates: {} };
+      const dupMap = data.duplicates || {};
+
+      setQueue((prev) => {
+        // Also detect duplicate SHA-256 within the pending queue itself for the same bank
+        const seenBankHash = new Map<string, string>();
+        return prev.map((row) => {
+          const resolvedHash = hashById.get(row.id) || row.fileHash;
+          if (!resolvedHash) return row;
+
+          const serverDup = dupMap[row.id];
+          if (serverDup && (row.status === "pending" || row.status === "checking")) {
+            return {
+              ...row,
+              fileHash: resolvedHash,
+              status: "duplicate",
+              stage: "Already uploaded — skipped",
+              resultSummary: `Matches existing "${serverDup.title}" (${serverDup.edition}, v${serverDup.versionNumber}) in ${serverDup.bankName}.`,
+              errorMessage: null,
+            };
+          }
+
+          if (row.status === "pending" || row.status === "checking") {
+            const key = `${row.bankId}:${resolvedHash}`;
+            const firstTitle = seenBankHash.get(key);
+            if (firstTitle) {
+              return {
+                ...row,
+                fileHash: resolvedHash,
+                status: "duplicate",
+                stage: "Duplicate in queue — skipped",
+                resultSummary: `Identical PDF content to "${firstTitle}" already in this upload queue.`,
+                errorMessage: null,
+              };
+            }
+            seenBankHash.set(key, row.title);
+          }
+
+          if (row.status === "checking") {
+            return {
+              ...row,
+              fileHash: resolvedHash,
+              status: "pending",
+              stage: "Ready to upload",
+            };
+          }
+          return resolvedHash !== row.fileHash ? { ...row, fileHash: resolvedHash } : row;
+        });
+      });
+    } finally {
+      setCheckingDuplicates(false);
     }
   }
 
-  async function handleUploadAndProcess(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedFile || !activeBankId) {
-      setUploadError("Please select both a bank and a PDF file.");
+  function addFilesToQueue(fileList: FileList | File[]) {
+    if (!effectiveDefaultBankId) {
+      setActionBanner({
+        kind: "error",
+        text: "Create a bank profile under My Banks before adding PDFs.",
+      });
       return;
     }
 
-    const catMeta = DOCUMENT_CATEGORIES.find((c) => c.value === category);
-    const parsedVersion = Number.parseInt(versionNumber, 10);
-    const parsedYear = publicationDate
-      ? Number.parseInt(publicationDate.slice(0, 4), 10)
-      : new Date().getFullYear();
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
 
-    setUploadError(null);
-    setUploadSuccess(null);
-    setProgress({
-      active: true,
-      stage: "Preparing PDF upload...",
-      percent: 2,
-      pagesDone: 0,
-      totalPages: 0,
-      ocrPages: 0,
-      chunksCreated: 0,
+    const today = new Date().toISOString().slice(0, 10);
+    const existingSignatures = new Set(queue.map((q) => q.fileSignature));
+    const skippedMessages: string[] = [];
+    const newItems: QueuedUploadItem[] = [];
+    const isBoqMode = uploadTab === "multi_boq";
+    const preset = nextEditionPreset;
+
+    incoming.forEach((file, idx) => {
+      if (!file.name.toLowerCase().endsWith(".pdf")) {
+        skippedMessages.push(`"${file.name}" skipped (only .pdf files are supported).`);
+        return;
+      }
+      if (file.size === 0) {
+        skippedMessages.push(`"${file.name}" skipped (file is empty).`);
+        return;
+      }
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        skippedMessages.push(`"${file.name}" skipped (exceeds 260 MB limit).`);
+        return;
+      }
+      const sig = `${file.name}::${file.size}::${file.lastModified}`;
+      if (existingSignatures.has(sig)) {
+        skippedMessages.push(`"${file.name}" is already in the pending upload list.`);
+        return;
+      }
+      existingSignatures.add(sig);
+
+      const inferred = inferPdfMetadata(file.name);
+      const usePreset = Boolean(preset && idx === 0);
+      const bankId = usePreset && preset ? preset.bankId : effectiveDefaultBankId;
+      const category: DocumentCategory = usePreset && preset
+        ? preset.category
+        : isBoqMode
+        ? "boq"
+        : inferCategoryFromFilename(file.name, "architectural_manual");
+
+      // Keep every BOQ as its own distinct document family by default so multiple BOQs never archive/overwrite each other
+      const family = usePreset && preset
+        ? preset.documentFamily
+        : cleanFamilyFromTitle(inferred.title);
+
+      const existingFam = (existingFamiliesByBank.get(bankId) || []).find(
+        (f) => f.family.toLowerCase() === family.toLowerCase()
+      );
+      const versionNum = usePreset && preset
+        ? preset.versionNumber
+        : String(existingFam ? existingFam.maxVersion + 1 : 1);
+
+      const editionLabel = usePreset && preset
+        ? preset.edition
+        : isBoqMode
+        ? inferred.edition === "Standard Edition"
+          ? "BOQ Rev 1"
+          : inferred.edition
+        : inferred.edition;
+
+      newItems.push({
+        id: makeClientId(),
+        file,
+        fileSignature: sig,
+        fileHash: null,
+        bankId,
+        category,
+        title: inferred.title,
+        documentFamily: family,
+        edition: editionLabel,
+        versionNumber: versionNum,
+        publicationDate: today,
+        lifecycleStatus: defaultLifecycle,
+        enableAutoVision: isBoqMode ? true : defaultAutoVision,
+        status: file.size <= PREFLIGHT_HASH_MAX_BYTES ? "checking" : "pending",
+        progressPercent: 0,
+        stage:
+          file.size <= PREFLIGHT_HASH_MAX_BYTES
+            ? "Checking for duplicates..."
+            : "Ready to upload",
+        resultSummary: null,
+        errorMessage: null,
+      });
     });
 
-    try {
-      const result = await uploadAndIndexPdf({
-        file: selectedFile,
-        userId: user.id,
-        bankId: activeBankId,
-        title: title.trim() || selectedFile.name.replace(/\.pdf$/i, ""),
-        documentFamily: documentFamily.trim() || undefined,
-        edition: edition.trim() || "Standard Edition",
-        versionNumber: Number.isFinite(parsedVersion) && parsedVersion > 0 ? parsedVersion : undefined,
-        editionYear: Number.isFinite(parsedYear) ? parsedYear : null,
-        publicationDate: publicationDate || null,
-        lifecycleStatus,
-        category,
-        documentType: catMeta?.defaultType || "manual",
-        enableAutoVision,
-        onProgress: (p) => setProgress({ active: true, ...p }),
+    if (preset && newItems.length > 0) {
+      setNextEditionPreset(null);
+    }
+
+    if (skippedMessages.length > 0) {
+      setActionBanner({
+        kind: "warning",
+        text: skippedMessages.slice(0, 3).join(" "),
+      });
+    } else if (newItems.length > 0) {
+      setActionBanner(null);
+    }
+
+    if (newItems.length > 0) {
+      setQueue((prev) => [...prev, ...newItems]);
+      void runPreflightDuplicateCheck(newItems);
+    }
+  }
+
+  function updateQueueItem(id: string, patch: Partial<QueuedUploadItem>) {
+    setQueue((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        const next = { ...item, ...patch };
+        // If user switched bank for a duplicate-flagged item, re-open as pending and re-check
+        if (patch.bankId && patch.bankId !== item.bankId && item.status === "duplicate") {
+          next.status = "pending";
+          next.stage = "Ready to upload";
+          next.resultSummary = null;
+        }
+        return next;
+      })
+    );
+  }
+
+  function removeQueueItem(id: string) {
+    setQueue((prev) => prev.filter((item) => item.id !== id));
+  }
+
+  function handleRetryFailed() {
+    setQueue((prev) =>
+      prev.map((item) =>
+        item.status === "failed"
+          ? {
+              ...item,
+              status: "pending",
+              progressPercent: 0,
+              stage: "Ready to retry",
+              errorMessage: null,
+            }
+          : item
+      )
+    );
+  }
+
+  function handleClearFinished() {
+    setQueue((prev) =>
+      prev.filter((item) => item.status !== "success" && item.status !== "duplicate")
+    );
+  }
+
+  async function handleStartBatchUpload() {
+    if (isBatchRunning) return;
+    const targets = queue.filter(
+      (item) => item.status === "pending" || item.status === "checking"
+    );
+    if (targets.length === 0) return;
+
+    setIsBatchRunning(true);
+    setActionBanner(null);
+
+    let succeeded = 0;
+    let duplicates = 0;
+    let failed = 0;
+
+    for (const item of targets) {
+      updateQueueItem(item.id, {
+        status: "uploading",
+        progressPercent: 2,
+        stage: "Starting upload...",
+        errorMessage: null,
       });
 
-      setProgress({
-        active: false,
-        stage: "Completed",
-        percent: 100,
-        pagesDone: result.totalPages,
-        totalPages: result.totalPages,
-        ocrPages: result.ocrPages,
-        chunksCreated: result.chunksCreated,
-      });
+      const catMeta = DOCUMENT_CATEGORIES.find((c) => c.value === item.category);
+      const parsedVer = Number.parseInt(item.versionNumber, 10);
+      const parsedYear = item.publicationDate
+        ? Number.parseInt(item.publicationDate.slice(0, 4), 10)
+        : new Date().getFullYear();
 
-      setUploadSuccess(
-        `"${result.title}" (${result.totalPages} pages, ${result.ocrPages} Vision/OCR pages, ${result.chunksCreated} semantic chunks) is indexed and ready! Older editions in this family were preserved as archived.`
-      );
-      setSelectedFile(null);
-      setTitle("");
-      await onRefresh();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Upload failed.";
-      setUploadError(message);
-      setProgress((p) => ({ ...p, active: false }));
-      await onRefresh();
+      try {
+        const result = await uploadAndIndexPdf({
+          file: item.file,
+          userId: user.id,
+          bankId: item.bankId,
+          title: item.title.trim() || item.file.name.replace(/\.pdf$/i, ""),
+          documentFamily: item.documentFamily.trim() || undefined,
+          edition: item.edition.trim() || "Standard Edition",
+          versionNumber:
+            Number.isFinite(parsedVer) && parsedVer > 0 ? parsedVer : undefined,
+          editionYear: Number.isFinite(parsedYear) ? parsedYear : null,
+          publicationDate: item.publicationDate || null,
+          lifecycleStatus: item.lifecycleStatus,
+          category: item.category,
+          documentType: catMeta?.defaultType || "manual",
+          enableAutoVision: item.enableAutoVision,
+          precomputedHash: item.fileHash || undefined,
+          onProgress: (p) => {
+            updateQueueItem(item.id, {
+              progressPercent: p.percent,
+              stage: p.stage,
+            });
+          },
+        });
+
+        succeeded += 1;
+        updateQueueItem(item.id, {
+          status: "success",
+          progressPercent: 100,
+          stage: "Indexed & Ready",
+          resultSummary: `${result.totalPages} page(s), ${result.chunksCreated} chunk(s)${
+            result.ocrPages > 0 ? `, ${result.ocrPages} Vision/OCR` : ""
+          }${result.boqItemCount > 0 ? `, ${result.boqItemCount} BOQ item(s)` : ""}`,
+          errorMessage: null,
+        });
+        // Refresh library immediately so successful uploads are visible & searchable even if a later file fails
+        await onRefresh();
+      } catch (err) {
+        if (err instanceof DuplicateDocumentError) {
+          duplicates += 1;
+          updateQueueItem(item.id, {
+            status: "duplicate",
+            progressPercent: 100,
+            stage: "Duplicate — skipped",
+            resultSummary: err.message,
+            errorMessage: null,
+          });
+        } else {
+          failed += 1;
+          updateQueueItem(item.id, {
+            status: "failed",
+            stage: "Upload failed",
+            errorMessage: err instanceof Error ? err.message : "Upload failed.",
+          });
+        }
+        // Continue uploading all remaining files cleanly!
+      }
+    }
+
+    await onRefresh();
+    setIsBatchRunning(false);
+
+    if (failed === 0 && succeeded > 0) {
+      setActionBanner({
+        kind: "success",
+        text: `Batch complete: ${succeeded} document(s) uploaded and indexed${
+          duplicates > 0 ? `, ${duplicates} duplicate(s) skipped` : ""
+        }. All uploaded documents are now searchable in BotBuddy.`,
+      });
+    } else if (succeeded > 0 && failed > 0) {
+      setActionBanner({
+        kind: "warning",
+        text: `Batch finished with partial success: ${succeeded} succeeded, ${failed} failed${
+          duplicates > 0 ? `, ${duplicates} duplicate(s) skipped` : ""
+        }. Successful uploads were saved; use "Retry Failed" to retry failed files.`,
+      });
+    } else if (failed > 0) {
+      setActionBanner({
+        kind: "error",
+        text: `Batch failed: ${failed} file(s) could not be uploaded. Review per-file errors below and retry.`,
+      });
+    } else if (duplicates > 0) {
+      setActionBanner({
+        kind: "warning",
+        text: `All ${duplicates} file(s) were duplicates already uploaded and were safely skipped.`,
+      });
     }
   }
 
@@ -314,8 +705,7 @@ export function DocumentsView({
     nextStatus: DocumentLifecycleStatus
   ) {
     setUpdatingLifecycleId(doc.id);
-    setUploadError(null);
-    setUploadSuccess(null);
+    setActionBanner(null);
     try {
       const res = await fetch(`/api/documents/${doc.id}`, {
         method: "PATCH",
@@ -324,13 +714,18 @@ export function DocumentsView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setUploadError(data.error || "Could not update version status.");
+        setActionBanner({
+          kind: "error",
+          text: data.error || "Could not update version status.",
+        });
       } else {
-        setUploadSuccess(
-          nextStatus === "latest"
-            ? `"${doc.title}" (${doc.edition}) is now marked as Latest; older editions in its family were automatically archived.`
-            : `"${doc.title}" (${doc.edition}) has been archived and preserved for historical comparisons.`
-        );
+        setActionBanner({
+          kind: "success",
+          text:
+            nextStatus === "latest"
+              ? `"${doc.title}" (${doc.edition}) is now marked Latest; other latest editions in its family were automatically archived.`
+              : `"${doc.title}" (${doc.edition}) has been archived and preserved for historical comparisons.`,
+        });
         await onRefresh();
       }
     } finally {
@@ -340,8 +735,7 @@ export function DocumentsView({
 
   async function handleSafeReindex(doc: DocumentRecord) {
     setReindexingId(doc.id);
-    setUploadError(null);
-    setUploadSuccess(null);
+    setActionBanner(null);
     try {
       const res = await fetch(`/api/documents/${doc.id}/reindex`, {
         method: "POST",
@@ -350,17 +744,64 @@ export function DocumentsView({
       });
       const data = await res.json();
       if (!res.ok) {
-        setUploadError(data.error || "Safe re-indexing failed.");
+        setActionBanner({
+          kind: "error",
+          text: data.error || "Safe re-indexing failed.",
+        });
       } else {
-        setUploadSuccess(
-          `Safely re-indexed "${doc.title}" with ${data.model} (${data.reindexedChunks} regenerated, ${data.skippedChunks} already up-to-date; PDF & extracted text preserved).`
-        );
+        setActionBanner({
+          kind: "success",
+          text: `Safely re-indexed "${doc.title}" with ${data.model} (${data.reindexedChunks} regenerated, ${data.skippedChunks} already up-to-date).`,
+        });
         await onRefresh();
       }
     } catch {
-      setUploadError("Network error while re-indexing embeddings.");
+      setActionBanner({
+        kind: "error",
+        text: "Network error while re-indexing embeddings.",
+      });
     } finally {
       setReindexingId(null);
+    }
+  }
+
+  async function handleDeleteConfirmed() {
+    if (!confirmDeleteDoc) return;
+    setDeleting(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch(`/api/documents/${confirmDeleteDoc.id}`, {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionBanner({
+          kind: "error",
+          text: data.error || `Could not delete "${confirmDeleteDoc.title}" (HTTP ${res.status}).`,
+        });
+      } else if (data.warning) {
+        setActionBanner({
+          kind: "warning",
+          text: `${data.message} ${data.warning}`,
+        });
+        await onRefresh();
+      } else {
+        setActionBanner({
+          kind: "success",
+          text:
+            data.message ||
+            `Successfully deleted "${confirmDeleteDoc.title}" (${confirmDeleteDoc.edition}).`,
+        });
+        await onRefresh();
+      }
+    } catch {
+      setActionBanner({
+        kind: "error",
+        text: "Network error while deleting document.",
+      });
+    } finally {
+      setDeleting(false);
+      setConfirmDeleteDoc(null);
     }
   }
 
@@ -387,27 +828,21 @@ export function DocumentsView({
     }
   }
 
-  async function handleDeleteConfirmed() {
-    if (!confirmDeleteDoc) return;
-    setDeleting(true);
-    try {
-      const res = await fetch(`/api/documents/${confirmDeleteDoc.id}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        setUploadError(data.error || "Delete failed.");
-      } else {
-        await onRefresh();
-      }
-    } finally {
-      setDeleting(false);
-      setConfirmDeleteDoc(null);
-    }
-  }
+  const categoryFilterPills: Array<{ value: string; label: string }> = [
+    { value: "all", label: t.allCategories },
+    { value: "boq", label: "BOQ" },
+    { value: "architectural_manual", label: "Architectural Manual" },
+    { value: "technical_spec", label: "Technical Specifications" },
+    { value: "material_spec", label: "Material Specifications" },
+    { value: "electrical_manual", label: "Electrical / MEP" },
+    { value: "furniture_spec", label: "Furniture Specs" },
+    { value: "construction_drawing", label: "Construction Drawings" },
+    { value: "other", label: "Other Documents" },
+  ];
 
   return (
     <div className="space-y-6">
+      {/* Header + Owner Key Toggle */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight">{t.title}</h1>
@@ -422,9 +857,9 @@ export function DocumentsView({
             </span>
             <button
               type="button"
-              disabled={ownerAuthLoading}
+              disabled={ownerAuthLoading || isBatchRunning}
               onClick={handleLockOwner}
-              className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-amber-500/50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-amber-500/50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <Lock className="h-3.5 w-3.5" />
               {t.lockOwnerBtn}
@@ -445,7 +880,39 @@ export function DocumentsView({
         )}
       </div>
 
-      {/* Public Read-Only Notice + Optional Discreet Owner Unlock Box */}
+      {/* Global Action Status Banner (Batch Upload / Archive / Delete Feedback) */}
+      {actionBanner && (
+        <div
+          className={`rounded-2xl border px-4 py-3 text-xs sm:text-sm flex items-start justify-between gap-3 ${
+            actionBanner.kind === "success"
+              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+              : actionBanner.kind === "warning"
+              ? "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+              : "border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300"
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            {actionBanner.kind === "success" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : actionBanner.kind === "warning" ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            )}
+            <span>{actionBanner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="p-0.5 hover:opacity-70 cursor-pointer shrink-0"
+            aria-label="Dismiss message"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Public Read-Only Notice + Discreet Owner Unlock Box */}
       {!isOwner && (
         <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
           <div className="flex items-start gap-3">
@@ -485,38 +952,93 @@ export function DocumentsView({
               </button>
             </form>
           )}
-          {ownerAuthError && (
-            <p className="text-xs text-red-500">{ownerAuthError}</p>
-          )}
+          {ownerAuthError && <p className="text-xs text-red-500">{ownerAuthError}</p>}
         </div>
       )}
 
-      {/* Owner-Only Multi-Version & BOQ Upload Form */}
+      {/* Owner-Only Multi-PDF & Dedicated Multi-BOQ Batch Upload Workspace */}
       {isOwner && (
-        <form
-          onSubmit={handleUploadAndProcess}
-          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6 space-y-4 shadow-sm"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-semibold text-sm">
-              <FileUp className="h-4 w-4 text-teal-500" />
-              {t.uploadTitle}
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6 space-y-4 shadow-sm">
+          {/* Upload Mode Tabs */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setUploadTab("multi_pdf")}
+                className={`px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                  uploadTab === "multi_pdf"
+                    ? "bg-teal-600 text-white shadow-sm"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <FileUp className="h-3.5 w-3.5" />
+                {t.tabMultiPdf}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUploadTab("multi_boq");
+                  setDefaultAutoVision(true);
+                }}
+                className={`px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                  uploadTab === "multi_boq"
+                    ? "bg-amber-600 text-white shadow-sm"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Table2 className="h-3.5 w-3.5" />
+                {t.tabMultiBoq}
+              </button>
             </div>
+
             <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={enableAutoVision}
-                onChange={(e) => setEnableAutoVision(e.target.checked)}
+                checked={defaultAutoVision}
+                onChange={(e) => setDefaultAutoVision(e.target.checked)}
                 className="rounded accent-teal-600"
               />
               <Sparkles className="h-3.5 w-3.5 text-teal-500" />
-              <span>Auto Vision OCR (scanned BOQs, drawings & material boards)</span>
+              <span>
+                {uploadTab === "multi_boq"
+                  ? "Gemini Vision OCR for scanned BOQ tables (recommended)"
+                  : "Auto Vision OCR (scanned pages, BOQs, drawings & material boards)"}
+              </span>
             </label>
           </div>
 
-          <div className="rounded-xl border border-teal-500/25 bg-teal-500/10 px-3.5 py-2 text-xs text-teal-700 dark:text-teal-300">
-            {t.newVersionHint}
+          <div
+            className={`rounded-xl border px-3.5 py-2 text-xs ${
+              uploadTab === "multi_boq"
+                ? "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                : "border-teal-500/25 bg-teal-500/10 text-teal-700 dark:text-teal-300"
+            }`}
+          >
+            {uploadTab === "multi_boq"
+              ? "Dedicated BOQ Batch Upload: Every BOQ PDF is kept as a separate document and never overwrites existing BOQs. Extracts Item Number, Description, Unit, Quantity, Rate, and Total (including scanned BOQ PDFs via Gemini Vision OCR)."
+              : t.newVersionHint}
           </div>
+
+          {nextEditionPreset && (
+            <div className="rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-700 dark:text-indigo-300 flex items-center justify-between gap-2">
+              <span>
+                <strong>Next Edition Ready:</strong> The next PDF you select will be assigned to{" "}
+                <strong>{nextEditionPreset.documentFamily}</strong> as{" "}
+                <strong>
+                  v{nextEditionPreset.versionNumber} ({nextEditionPreset.edition})
+                </strong>
+                .
+              </span>
+              <button
+                type="button"
+                onClick={() => setNextEditionPreset(null)}
+                className="p-0.5 hover:opacity-70 cursor-pointer"
+                aria-label="Clear edition preset"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {banks.length === 0 ? (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-sm text-amber-600 dark:text-amber-300 flex items-center gap-2">
@@ -525,15 +1047,17 @@ export function DocumentsView({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              {/* Batch Defaults Row */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                    {t.selectBank} *
+                    Default Bank for New Files *
                   </label>
                   <select
-                    value={activeBankId}
-                    onChange={(e) => setSelectedBankId(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-sm outline-none focus:border-teal-500"
+                    value={effectiveDefaultBankId}
+                    onChange={(e) => setDefaultBankId(e.target.value)}
+                    disabled={isBatchRunning}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
                   >
                     {banks.map((b) => (
                       <option key={b.id} value={b.id}>
@@ -545,213 +1069,848 @@ export function DocumentsView({
 
                 <div>
                   <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                    {t.categoryLabel} *
+                    Default Version Status
                   </label>
                   <select
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value as DocumentCategory)}
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-sm outline-none focus:border-teal-500"
+                    value={defaultLifecycle}
+                    onChange={(e) =>
+                      setDefaultLifecycle(e.target.value as DocumentLifecycleStatus)
+                    }
+                    disabled={isBatchRunning}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
                   >
-                    {DOCUMENT_CATEGORIES.map((cat) => (
-                      <option key={cat.value} value={cat.value}>
-                        {language === "ur" ? cat.labelUr : cat.labelEn}
-                      </option>
-                    ))}
+                    <option value="latest">{t.statusLatest}</option>
+                    <option value="archived">{t.statusArchived}</option>
+                    <option value="draft">{t.statusDraft}</option>
                   </select>
                 </div>
 
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                    {t.documentTitle} *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="e.g., UBL Branch Design Manual — 3rd Edition 2026 or Civil BOQ"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-sm outline-none focus:border-teal-500"
-                  />
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    disabled={isBatchRunning}
+                    onClick={() => multiFileInputRef.current?.click()}
+                    className={`w-full rounded-xl border px-3 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-50 ${
+                      uploadTab === "multi_boq"
+                        ? "border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
+                        : "border-teal-500/50 bg-teal-500/10 text-teal-700 dark:text-teal-300 hover:bg-teal-500/20"
+                    }`}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {uploadTab === "multi_boq"
+                      ? t.chooseMultipleBoqs
+                      : t.chooseMultiplePdfs}
+                  </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-                <div className="lg:col-span-2">
-                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                    {t.documentFamily}
-                  </label>
-                  <input
-                    type="text"
-                    list="botbuddy-doc-families"
-                    value={documentFamily}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDocumentFamily(val);
-                      const existing = existingFamiliesForBank.find(
-                        (f) => f.family.toLowerCase() === val.trim().toLowerCase()
-                      );
-                      if (existing) {
-                        setVersionNumber(String(existing.maxVersion + 1));
-                      }
-                    }}
-                    placeholder={t.documentFamilyPlaceholder}
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-sm outline-none focus:border-teal-500"
-                  />
-                  <datalist id="botbuddy-doc-families">
-                    {existingFamiliesForBank.map((f) => (
-                      <option key={f.family} value={f.family} />
-                    ))}
-                  </datalist>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                    {t.editionLabel}
-                  </label>
-                  <input
-                    type="text"
-                    value={edition}
-                    onChange={(e) => setEdition(e.target.value)}
-                    placeholder={t.editionPlaceholder}
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-sm outline-none focus:border-teal-500"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                      {t.versionNumber}
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={999}
-                      value={versionNumber}
-                      onChange={(e) => setVersionNumber(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2.5 text-sm font-mono outline-none focus:border-teal-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                      {t.lifecycleLabel}
-                    </label>
-                    <select
-                      value={lifecycleStatus}
-                      onChange={(e) =>
-                        setLifecycleStatus(e.target.value as DocumentLifecycleStatus)
-                      }
-                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-2.5 text-xs font-semibold outline-none focus:border-teal-500"
-                    >
-                      <option value="latest">{t.statusLatest}</option>
-                      <option value="archived">{t.statusArchived}</option>
-                      <option value="draft">{t.statusDraft}</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                    {t.publicationDate}
-                  </label>
-                  <input
-                    type="date"
-                    value={publicationDate}
-                    onChange={(e) => setPublicationDate(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5 text-xs font-mono outline-none focus:border-teal-500"
-                  />
-                </div>
-              </div>
-
-              {/* File Dropzone */}
-              <label className="block rounded-2xl border-2 border-dashed border-[var(--border-subtle)] hover:border-teal-500/60 bg-[var(--bg-elevated)]/60 p-5 text-center transition cursor-pointer">
+              {/* Multi-File Drag & Drop Zone */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!isBatchRunning) setIsDraggingOver(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDraggingOver(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDraggingOver(false);
+                  if (!isBatchRunning && e.dataTransfer.files?.length > 0) {
+                    addFilesToQueue(e.dataTransfer.files);
+                  }
+                }}
+                onClick={() => {
+                  if (!isBatchRunning) multiFileInputRef.current?.click();
+                }}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if ((e.key === "Enter" || e.key === " ") && !isBatchRunning) {
+                    e.preventDefault();
+                    multiFileInputRef.current?.click();
+                  }
+                }}
+                className={`rounded-2xl border-2 border-dashed p-6 text-center transition cursor-pointer ${
+                  isDraggingOver
+                    ? uploadTab === "multi_boq"
+                      ? "border-amber-500 bg-amber-500/15 scale-[1.005]"
+                      : "border-teal-500 bg-teal-500/15 scale-[1.005]"
+                    : "border-[var(--border-subtle)] hover:border-teal-500/60 bg-[var(--bg-elevated)]/60"
+                }`}
+              >
                 <input
+                  ref={multiFileInputRef}
                   type="file"
                   accept="application/pdf,.pdf"
-                  disabled={progress.active}
-                  onChange={(e) => handleFilePicked(e.target.files?.[0] || null)}
+                  multiple
+                  disabled={isBatchRunning}
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      addFilesToQueue(e.target.files);
+                      e.target.value = "";
+                    }
+                  }}
                   className="hidden"
                 />
-                <FileUp className="h-7 w-7 mx-auto text-teal-500 mb-2" />
-                {selectedFile ? (
-                  <div>
-                    <div className="font-semibold text-sm text-teal-600 dark:text-teal-300">
-                      {selectedFile.name}
-                    </div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      {formatBytes(selectedFile.size)} · Ready to upload & index
-                    </div>
-                  </div>
+                {uploadTab === "multi_boq" ? (
+                  <Table2 className="h-8 w-8 mx-auto text-amber-500 mb-2" />
                 ) : (
-                  <div>
-                    <div className="font-semibold text-sm">{t.choosePdf}</div>
-                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      {t.dragDropHint}
-                    </div>
-                  </div>
+                  <FileUp className="h-8 w-8 mx-auto text-teal-500 mb-2" />
                 )}
-              </label>
-
-              {/* Live Progress Bar */}
-              {progress.active && (
-                <div className="rounded-xl border border-teal-500/30 bg-teal-500/10 p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 text-xs font-semibold">
-                    <span className="flex items-center gap-2 text-teal-700 dark:text-teal-300">
-                      <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-                      {progress.stage}
-                    </span>
-                    <span className="font-mono">{progress.percent}%</span>
-                  </div>
-                  <div className="w-full h-2.5 rounded-full bg-black/15 dark:bg-white/10 overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-teal-500 to-emerald-400 transition-all duration-300"
-                      style={{ width: `${progress.percent}%` }}
-                    />
-                  </div>
-                  {progress.totalPages > 0 && (
-                    <div className="flex flex-wrap gap-4 text-[11px] text-[var(--text-secondary)] font-mono">
-                      <span>
-                        Pages: {progress.pagesDone}/{progress.totalPages}
-                      </span>
-                      <span>Vision/OCR Pages: {progress.ocrPages}</span>
-                      <span>Indexed Chunks: {progress.chunksCreated}</span>
-                    </div>
-                  )}
+                <div className="font-semibold text-sm">
+                  {uploadTab === "multi_boq"
+                    ? t.chooseMultipleBoqs
+                    : t.chooseMultiplePdfs}
                 </div>
-              )}
-
-              {uploadError && (
-                <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-500 dark:text-red-300">
-                  {uploadError}
+                <div className="text-xs text-[var(--text-secondary)] mt-1 max-w-xl mx-auto">
+                  {uploadTab === "multi_boq"
+                    ? t.dropMultipleBoqHint
+                    : t.dropMultipleHint}
                 </div>
-              )}
-
-              {uploadSuccess && (
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>{uploadSuccess}</span>
-                </div>
-              )}
-
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={progress.active || !selectedFile || !activeBankId}
-                  className="rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-50 text-white font-semibold text-sm px-5 py-2.5 flex items-center gap-2 shadow-md cursor-pointer transition"
-                >
-                  {progress.active ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <FileUp className="h-4 w-4" />
-                  )}
-                  {t.uploadAndIndex}
-                </button>
               </div>
+
+              {/* Datalist of existing document families for easy version grouping */}
+              <datalist id="botbuddy-all-families">
+                {allFamiliesList.map((f) => (
+                  <option key={f} value={f} />
+                ))}
+              </datalist>
+
+              {/* Pending & Active Upload Queue List */}
+              {queue.length > 0 && (
+                <div className="space-y-3 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                      <span>
+                        {t.pendingQueueTitle} ({queueStats.total})
+                      </span>
+                      {checkingDuplicates && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-teal-600 dark:text-teal-300">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Checking duplicates...
+                        </span>
+                      )}
+                      {queueStats.success > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[10px]">
+                          {queueStats.success} Ready
+                        </span>
+                      )}
+                      {queueStats.duplicate > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px]">
+                          {queueStats.duplicate} Duplicate Skipped
+                        </span>
+                      )}
+                      {queueStats.failed > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-red-500/15 text-red-500 text-[10px]">
+                          {queueStats.failed} Failed
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {queueStats.failed > 0 && !isBatchRunning && (
+                        <button
+                          type="button"
+                          onClick={handleRetryFailed}
+                          className="px-3 py-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          {t.retryFailed} ({queueStats.failed})
+                        </button>
+                      )}
+                      {(queueStats.success > 0 || queueStats.duplicate > 0) &&
+                        !isBatchRunning && (
+                          <button
+                            type="button"
+                            onClick={handleClearFinished}
+                            className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs font-medium cursor-pointer"
+                          >
+                            {t.clearFinished}
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        disabled={isBatchRunning || queueStats.pending === 0}
+                        onClick={handleStartBatchUpload}
+                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-md cursor-pointer"
+                      >
+                        {isBatchRunning ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FileUp className="h-3.5 w-3.5" />
+                        )}
+                        {isBatchRunning
+                          ? `Uploading (${queueStats.success + queueStats.failed + queueStats.duplicate}/${queueStats.total})...`
+                          : `${t.startBatchUpload} (${queueStats.pending})`}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Per-File Queue Rows */}
+                  <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
+                    {queue.map((item) => {
+                      const editable =
+                        !isBatchRunning &&
+                        (item.status === "pending" ||
+                          item.status === "checking" ||
+                          item.status === "failed" ||
+                          item.status === "duplicate");
+
+                      return (
+                        <div
+                          key={item.id}
+                          className={`rounded-xl border p-3.5 space-y-2.5 transition ${
+                            item.status === "success"
+                              ? "border-emerald-500/35 bg-emerald-500/5"
+                              : item.status === "failed"
+                              ? "border-red-500/35 bg-red-500/5"
+                              : item.status === "duplicate"
+                              ? "border-amber-500/35 bg-amber-500/5"
+                              : item.status === "uploading"
+                              ? "border-teal-500/50 bg-teal-500/5"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {item.category === "boq" ? (
+                                  <Table2 className="h-4 w-4 text-amber-500 shrink-0" />
+                                ) : (
+                                  <FileText className="h-4 w-4 text-teal-500 shrink-0" />
+                                )}
+                                <span className="font-semibold text-xs sm:text-sm truncate">
+                                  {item.file.name}
+                                </span>
+                                <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                                  {formatBytes(item.file.size)}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                                  {getShortCategoryLabel(item.category)}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                  item.status === "success"
+                                    ? "bg-emerald-500/20 text-emerald-600 dark:text-emerald-300"
+                                    : item.status === "failed"
+                                    ? "bg-red-500/20 text-red-500"
+                                    : item.status === "duplicate"
+                                    ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                                    : item.status === "uploading"
+                                    ? "bg-teal-500/20 text-teal-700 dark:text-teal-300"
+                                    : "bg-slate-500/15 text-[var(--text-secondary)]"
+                                }`}
+                              >
+                                {item.status}
+                              </span>
+                              {item.status !== "uploading" && (
+                                <button
+                                  type="button"
+                                  onClick={() => removeQueueItem(item.id)}
+                                  title={t.removeFromQueue}
+                                  className="p-1 rounded-lg text-[var(--text-secondary)] hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                                >
+                                  <X className="h-4 w-4" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Editable Per-File Metadata Grid */}
+                          {editable && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs">
+                              <input
+                                type="text"
+                                value={item.title}
+                                onChange={(e) =>
+                                  updateQueueItem(item.id, { title: e.target.value })
+                                }
+                                placeholder="Document Title"
+                                aria-label="Document Title"
+                                className="lg:col-span-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs outline-none focus:border-teal-500"
+                              />
+                              <select
+                                value={item.bankId}
+                                onChange={(e) => {
+                                  const nextBank = e.target.value;
+                                  updateQueueItem(item.id, { bankId: nextBank });
+                                  void runPreflightDuplicateCheck([
+                                    { ...item, bankId: nextBank, status: "pending" },
+                                  ]);
+                                }}
+                                aria-label="Bank"
+                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs outline-none focus:border-teal-500"
+                              >
+                                {banks.map((b) => (
+                                  <option key={b.id} value={b.id}>
+                                    {b.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <select
+                                value={item.category}
+                                onChange={(e) =>
+                                  updateQueueItem(item.id, {
+                                    category: e.target.value as DocumentCategory,
+                                    enableAutoVision:
+                                      e.target.value === "boq" ? true : item.enableAutoVision,
+                                  })
+                                }
+                                aria-label="Document Type"
+                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs outline-none focus:border-teal-500"
+                              >
+                                {DOCUMENT_CATEGORIES.map((cat) => (
+                                  <option key={cat.value} value={cat.value}>
+                                    {getShortCategoryLabel(cat.value)}
+                                  </option>
+                                ))}
+                              </select>
+                              <input
+                                type="text"
+                                list="botbuddy-all-families"
+                                value={item.documentFamily}
+                                onChange={(e) => {
+                                  const fam = e.target.value;
+                                  const match = (
+                                    existingFamiliesByBank.get(item.bankId) || []
+                                  ).find((f) => f.family.toLowerCase() === fam.trim().toLowerCase());
+                                  updateQueueItem(item.id, {
+                                    documentFamily: fam,
+                                    ...(match
+                                      ? { versionNumber: String(match.maxVersion + 1) }
+                                      : {}),
+                                  });
+                                }}
+                                placeholder="Document Family"
+                                aria-label="Document Family"
+                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs outline-none focus:border-teal-500"
+                              />
+                              <div className="flex gap-1.5">
+                                <input
+                                  type="text"
+                                  value={item.edition}
+                                  onChange={(e) =>
+                                    updateQueueItem(item.id, { edition: e.target.value })
+                                  }
+                                  placeholder="Edition / Rev"
+                                  aria-label="Edition"
+                                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs outline-none focus:border-teal-500"
+                                />
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={999}
+                                  value={item.versionNumber}
+                                  onChange={(e) =>
+                                    updateQueueItem(item.id, {
+                                      versionNumber: e.target.value,
+                                    })
+                                  }
+                                  title="Version Number"
+                                  aria-label="Version Number"
+                                  className="w-12 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1.5 text-xs font-mono text-center outline-none focus:border-teal-500"
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Individual File Progress Bar & Status Line */}
+                          {item.status === "uploading" && (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between text-[11px] text-teal-700 dark:text-teal-300 font-medium">
+                                <span className="flex items-center gap-1.5 truncate">
+                                  <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                                  <span className="truncate">{item.stage}</span>
+                                </span>
+                                <span className="font-mono shrink-0">
+                                  {item.progressPercent}%
+                                </span>
+                              </div>
+                              <div className="w-full h-2 rounded-full bg-black/15 dark:bg-white/10 overflow-hidden">
+                                <div
+                                  className="h-full bg-gradient-to-r from-teal-500 to-emerald-400 transition-all duration-300"
+                                  style={{ width: `${item.progressPercent}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {item.status === "success" && item.resultSummary && (
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                              <span>Uploaded & indexed: {item.resultSummary}</span>
+                            </div>
+                          )}
+
+                          {item.status === "duplicate" && item.resultSummary && (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              <span>{item.resultSummary}</span>
+                            </div>
+                          )}
+
+                          {item.status === "failed" && item.errorMessage && (
+                            <div className="text-[11px] text-red-600 dark:text-red-300 flex items-center gap-1.5">
+                              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                              <span>{item.errorMessage}</span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </>
           )}
-        </form>
+        </div>
       )}
 
-      {/* Search Inside Documents (Keywords, BOQ Items, Materials, Sections, Page Numbers) */}
+      {/* Searchable Document Management Section (Filters + Table/Cards) */}
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="relative flex-1 min-w-[220px]">
+            <Search className="h-4 w-4 text-[var(--text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={tableQuery}
+              onChange={(e) => setTableQuery(e.target.value)}
+              placeholder={t.filterTablePlaceholder}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] pl-9 pr-3 py-2 text-xs sm:text-sm outline-none focus:border-teal-500"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <select
+              value={filterBankId}
+              onChange={(e) => setFilterBankId(e.target.value)}
+              aria-label="Filter by Bank"
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
+            >
+              <option value="all">
+                {t.allBanks} ({documents.length})
+              </option>
+              {banks.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name} ({documents.filter((d) => d.bankId === b.id).length})
+                </option>
+              ))}
+            </select>
+
+            <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
+              {(
+                [
+                  ["all", t.allVersions],
+                  ["latest", t.statusLatest],
+                  ["archived", t.statusArchived],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => setFilterLifecycle(val)}
+                  className={`px-2.5 py-1.5 rounded-lg font-medium transition cursor-pointer ${
+                    filterLifecycle === val
+                      ? "bg-teal-600 text-white"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onRefresh()}
+              className="p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              title="Refresh documents"
+            >
+              <RefreshCw className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Category Filter Pills */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+          {categoryFilterPills.map((pill) => {
+            const count = categoryCounts[pill.value] || 0;
+            const active = filterCategory === pill.value;
+            return (
+              <button
+                key={pill.value}
+                type="button"
+                onClick={() => setFilterCategory(pill.value)}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+                  active
+                    ? pill.value === "boq"
+                      ? "bg-amber-600 text-white border-amber-600"
+                      : "bg-teal-600 text-white border-teal-600"
+                    : "bg-[var(--bg-elevated)]/60 border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {pill.label} ({count})
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Desktop Table View */}
+        <div className="hidden lg:block rounded-xl border border-[var(--border-subtle)] overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="bg-[var(--bg-elevated)] text-[var(--text-secondary)] text-[11px] uppercase tracking-wide">
+              <tr>
+                <th className="px-3.5 py-2.5 font-semibold">{t.colDocumentName}</th>
+                <th className="px-3 py-2.5 font-semibold">{t.colBank}</th>
+                <th className="px-3 py-2.5 font-semibold">{t.colDocType}</th>
+                <th className="px-3 py-2.5 font-semibold">{t.colEditionVersion}</th>
+                <th className="px-3 py-2.5 font-semibold">{t.colUploadDate}</th>
+                <th className="px-3 py-2.5 font-semibold">{t.colStatus}</th>
+                <th className="px-3 py-2.5 font-semibold text-right">{t.colFileSize}</th>
+                <th className="px-3.5 py-2.5 font-semibold text-right">{t.colActions}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {filteredDocuments.map((doc) => {
+                const pct =
+                  doc.pageCount > 0
+                    ? Math.min(100, Math.round((doc.processedPages / doc.pageCount) * 100))
+                    : 0;
+                const activeOp = isDocumentActivelyProcessing(doc);
+                return (
+                  <tr key={doc.id} className="hover:bg-[var(--bg-elevated)]/40 transition">
+                    <td className="px-3.5 py-3 max-w-[280px]">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div
+                          className={`h-8 w-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                            doc.category === "boq"
+                              ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                              : "bg-teal-500/15 text-teal-600 dark:text-teal-300"
+                          }`}
+                        >
+                          {doc.category === "boq" ? (
+                            <Table2 className="h-4 w-4" />
+                          ) : (
+                            <FileText className="h-4 w-4" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[var(--text-primary)] truncate" title={doc.title}>
+                            {doc.title}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                            {doc.pageCount}p · {doc.chunkCount} chunks
+                            {(doc.boqItemCount || 0) > 0
+                              ? ` · ${doc.boqItemCount} BOQ rows`
+                              : ""}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300 border border-teal-500/25">
+                        {doc.bankName}
+                      </span>
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                          doc.category === "boq"
+                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                            : "bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border-indigo-500/20"
+                        }`}
+                      >
+                        {getShortCategoryLabel(doc.category)}
+                      </span>
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                            doc.lifecycleStatus === "latest"
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                              : doc.lifecycleStatus === "archived"
+                              ? "bg-slate-500/15 text-slate-600 dark:text-slate-300"
+                              : "bg-purple-500/15 text-purple-600 dark:text-purple-300"
+                          }`}
+                        >
+                          {doc.lifecycleStatus}
+                        </span>
+                        <span className="font-mono text-[11px]">
+                          v{doc.versionNumber} · {doc.edition}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap text-[11px] text-[var(--text-secondary)]">
+                      {new Date(doc.createdAt).toLocaleDateString()}
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                          doc.status === "ready"
+                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                            : doc.status === "failed"
+                            ? "bg-red-500/15 text-red-500"
+                            : "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                        }`}
+                      >
+                        {doc.status === "ready"
+                          ? t.statusReady
+                          : doc.status === "failed"
+                          ? t.statusFailed
+                          : `${t.statusProcessing} (${pct}%)`}
+                      </span>
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap text-right font-mono text-[11px] text-[var(--text-secondary)]">
+                      {formatBytes(doc.fileSizeBytes)}
+                    </td>
+                    <td className="px-3.5 py-3 whitespace-nowrap">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenViewer({
+                              id: doc.id,
+                              title: doc.title,
+                              bankName: doc.bankName,
+                              page: 1,
+                            })
+                          }
+                          title={t.openViewer}
+                          className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="h-3 w-3" />
+                          PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDetailsDocId(doc.id)}
+                          title={t.viewDetails}
+                          className="px-2 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Info className="h-3 w-3 text-teal-500" />
+                          {t.viewDetails}
+                        </button>
+
+                        {isOwner && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setUploadTab(
+                                  doc.category === "boq" ? "multi_boq" : "multi_pdf"
+                                );
+                                setDefaultBankId(doc.bankId);
+                                setNextEditionPreset({
+                                  bankId: doc.bankId,
+                                  documentFamily: doc.documentFamily || doc.title,
+                                  category: doc.category,
+                                  versionNumber: String((doc.versionNumber || 1) + 1),
+                                  edition:
+                                    doc.category === "boq"
+                                      ? `BOQ Rev ${(doc.versionNumber || 1) + 1}`
+                                      : `Edition v${(doc.versionNumber || 1) + 1}`,
+                                });
+                                window.scrollTo({ top: 0, behavior: "smooth" });
+                              }}
+                              title={t.replaceFile}
+                              className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5 text-teal-500" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={updatingLifecycleId === doc.id}
+                              onClick={() =>
+                                handleToggleLifecycle(
+                                  doc,
+                                  doc.lifecycleStatus === "latest" ? "archived" : "latest"
+                                )
+                              }
+                              title={
+                                doc.lifecycleStatus === "latest"
+                                  ? t.archiveEdition
+                                  : t.markAsLatest
+                              }
+                              className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500/50 disabled:opacity-40 cursor-pointer"
+                            >
+                              {updatingLifecycleId === doc.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Archive className="h-3.5 w-3.5 text-amber-500" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={reindexingId === doc.id}
+                              onClick={() => handleSafeReindex(doc)}
+                              title={t.reprocessDoc}
+                              className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 disabled:opacity-40 cursor-pointer"
+                            >
+                              {reindexingId === doc.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-500" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5 text-teal-500" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={activeOp}
+                              onClick={() => setConfirmDeleteDoc(doc)}
+                              title={activeOp ? t.deleteWarningActive : t.deletePdf}
+                              className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-red-500/50 hover:text-red-500 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+
+              {filteredDocuments.length === 0 && (
+                <tr>
+                  <td
+                    colSpan={8}
+                    className="px-4 py-10 text-center text-sm text-[var(--text-secondary)]"
+                  >
+                    {documents.length === 0
+                      ? UI_COPY[language].dashboard.noDocsYet
+                      : "No documents match the selected search and filters."}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Mobile Card View (< lg) */}
+        <div className="lg:hidden space-y-3">
+          {filteredDocuments.map((doc) => {
+            const pct =
+              doc.pageCount > 0
+                ? Math.min(100, Math.round((doc.processedPages / doc.pageCount) * 100))
+                : 0;
+            const activeOp = isDocumentActivelyProcessing(doc);
+            return (
+              <div
+                key={doc.id}
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-bold text-sm break-words">{doc.title}</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300">
+                    {doc.bankName}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase ${
+                      doc.lifecycleStatus === "latest"
+                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                        : "bg-slate-500/15 text-slate-600 dark:text-slate-300"
+                    }`}
+                  >
+                    {doc.lifecycleStatus}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                  <span>{getShortCategoryLabel(doc.category)}</span>
+                  <span className="font-mono">
+                    v{doc.versionNumber} · {doc.edition}
+                  </span>
+                  <span className="font-mono">{formatBytes(doc.fileSizeBytes)}</span>
+                  <span>
+                    <Layers className="h-3 w-3 inline mr-0.5" />
+                    {doc.pageCount}p
+                  </span>
+                  <span>{new Date(doc.createdAt).toLocaleDateString()}</span>
+                  <span className="font-semibold">
+                    {doc.status === "ready"
+                      ? t.statusReady
+                      : doc.status === "failed"
+                      ? t.statusFailed
+                      : `${t.statusProcessing} (${pct}%)`}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenViewer({
+                        id: doc.id,
+                        title: doc.title,
+                        bankName: doc.bankName,
+                        page: 1,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    {t.openViewer}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetailsDocId(doc.id)}
+                    className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-medium inline-flex items-center gap-1"
+                  >
+                    <Info className="h-3.5 w-3.5 text-teal-500" />
+                    {t.viewDetails}
+                  </button>
+                  {isOwner && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={updatingLifecycleId === doc.id}
+                        onClick={() =>
+                          handleToggleLifecycle(
+                            doc,
+                            doc.lifecycleStatus === "latest" ? "archived" : "latest"
+                          )
+                        }
+                        className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-medium inline-flex items-center gap-1"
+                      >
+                        <Archive className="h-3.5 w-3.5 text-amber-500" />
+                        {doc.lifecycleStatus === "latest"
+                          ? t.archiveEdition
+                          : t.markAsLatest}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={activeOp}
+                        onClick={() => setConfirmDeleteDoc(doc)}
+                        className="px-2.5 py-1.5 rounded-lg border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {t.deletePdf}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          {filteredDocuments.length === 0 && (
+            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-8 text-center text-xs text-[var(--text-secondary)]">
+              No documents match the selected search and filters.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Full-Text Search Inside Documents (Keywords, BOQ Items, Sections, Pages) */}
       <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-4">
         <div className="flex items-center gap-2 font-semibold text-sm">
           <FileSearch className="h-4 w-4 text-teal-500" />
@@ -777,7 +1936,7 @@ export function DocumentsView({
             <option value="all">All Filtered Documents</option>
             {filteredDocuments.map((d) => (
               <option key={d.id} value={d.id}>
-                {d.bankName} — {d.title} (v{d.versionNumber} · {d.edition})
+                {d.bankName} — {d.title} (v{d.versionNumber})
               </option>
             ))}
           </select>
@@ -802,7 +1961,11 @@ export function DocumentsView({
               disabled={searching}
               className="flex-1 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold px-3 py-2 flex items-center justify-center gap-1 cursor-pointer"
             >
-              {searching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+              {searching ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Search className="h-3.5 w-3.5" />
+              )}
               Go
             </button>
           </div>
@@ -838,17 +2001,6 @@ export function DocumentsView({
                         ({hit.edition}
                         {hit.versionNumber ? ` · v${hit.versionNumber}` : ""})
                       </span>
-                      {hit.lifecycleStatus && (
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                            hit.lifecycleStatus === "latest"
-                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                              : "bg-slate-500/15 text-slate-500 dark:text-slate-300"
-                          }`}
-                        >
-                          {hit.lifecycleStatus}
-                        </span>
-                      )}
                     </div>
                     <span className="font-mono font-semibold text-amber-600 dark:text-amber-300">
                       PDF Page {hit.pageNumber}
@@ -875,293 +2027,66 @@ export function DocumentsView({
         )}
       </div>
 
-      {/* Document Library Header & Multi-Dimensional Filters (Bank, Category, Version Status) */}
-      <div className="space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={() => setFilterBankId("all")}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                filterBankId === "all"
-                  ? "bg-teal-600 text-white border-teal-600"
-                  : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
-              }`}
-            >
-              {t.allBanks} ({documents.length})
-            </button>
-            {banks.map((b) => (
-              <button
-                key={b.id}
-                type="button"
-                onClick={() => setFilterBankId(b.id)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                  filterBankId === b.id
-                    ? "bg-teal-600 text-white border-teal-600"
-                    : "bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
-                }`}
-              >
-                {b.name} ({documents.filter((d) => d.bankId === b.id).length})
-              </button>
-            ))}
-          </div>
+      {/* Document Details Modal */}
+      {detailsDocId && (
+        <DocumentDetailsModal
+          documentId={detailsDocId}
+          language={language}
+          onClose={() => setDetailsDocId(null)}
+          onOpenViewer={onOpenViewer}
+        />
+      )}
 
-          <button
-            type="button"
-            onClick={() => onRefresh()}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={filterCategory}
-            onChange={(e) => setFilterCategory(e.target.value)}
-            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium outline-none focus:border-teal-500"
-          >
-            <option value="all">{t.allCategories}</option>
-            {DOCUMENT_CATEGORIES.map((cat) => (
-              <option key={cat.value} value={cat.value}>
-                {language === "ur" ? cat.labelUr : cat.labelEn}
-              </option>
-            ))}
-          </select>
-
-          <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-xs">
-            {(
-              [
-                ["all", t.allVersions],
-                ["latest", t.statusLatest],
-                ["archived", t.statusArchived],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setFilterLifecycle(val)}
-                className={`px-2.5 py-1 rounded-lg font-medium transition cursor-pointer ${
-                  filterLifecycle === val
-                    ? "bg-teal-600 text-white"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Document Cards List */}
-      <div className="grid grid-cols-1 gap-3.5">
-        {filteredDocuments.map((doc) => {
-          const pct =
-            doc.pageCount > 0
-              ? Math.min(100, Math.round((doc.processedPages / doc.pageCount) * 100))
-              : 0;
-          const isBoq = doc.category === "boq";
-          return (
-            <div
-              key={doc.id}
-              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:border-teal-500/40 transition"
-            >
-              <div className="flex items-start gap-3.5 min-w-0">
-                <div
-                  className={`h-11 w-11 rounded-xl flex items-center justify-center shrink-0 ${
-                    isBoq
-                      ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
-                      : "bg-teal-500/15 text-teal-600 dark:text-teal-300"
-                  }`}
-                >
-                  {isBoq ? <Table2 className="h-5 w-5" /> : <FileText className="h-5 w-5" />}
-                </div>
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h3 className="font-bold text-sm sm:text-base break-words">{doc.title}</h3>
-                    <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300 border border-teal-500/25">
-                      {doc.bankName}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
-                        doc.lifecycleStatus === "latest"
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25"
-                          : doc.lifecycleStatus === "archived"
-                          ? "bg-slate-500/15 text-slate-600 dark:text-slate-300 border border-slate-500/25"
-                          : "bg-purple-500/15 text-purple-600 dark:text-purple-300 border border-purple-500/25"
-                      }`}
-                    >
-                      {doc.lifecycleStatus === "latest"
-                        ? t.statusLatest
-                        : doc.lifecycleStatus === "archived"
-                        ? t.statusArchived
-                        : t.statusDraft}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-subtle)]">
-                      v{doc.versionNumber} · {doc.edition}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20">
-                      {getCategoryLabel(doc.category, language)}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                        doc.status === "ready"
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                          : doc.status === "failed"
-                          ? "bg-red-500/15 text-red-500"
-                          : "bg-amber-500/15 text-amber-600 dark:text-amber-300"
-                      }`}
-                    >
-                      {doc.status === "ready"
-                        ? t.statusReady
-                        : doc.status === "failed"
-                        ? t.statusFailed
-                        : `${t.statusProcessing} (${pct}%)`}
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-secondary)]">
-                    <span className="font-mono">
-                      {doc.processedPages}/{doc.pageCount} {t.pagesCount}
-                    </span>
-                    <span className="font-mono">{formatBytes(doc.fileSizeBytes)}</span>
-                    <span className="inline-flex items-center gap-1">
-                      <Layers className="h-3 w-3" />
-                      {doc.chunkCount} {t.chunksCount}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-teal-600 dark:text-teal-400">
-                      <Sparkles className="h-3 w-3" />
-                      {doc.ocrPagesCount} {t.visionOcrCount}
-                    </span>
-                    {(doc.boqItemCount || 0) > 0 && (
-                      <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-300 font-semibold">
-                        <Table2 className="h-3 w-3" />
-                        {doc.boqItemCount} {t.boqItemsCount}
-                      </span>
-                    )}
-                    {doc.publicationDate && (
-                      <span>Published: {doc.publicationDate}</span>
-                    )}
-                    <span>Uploaded: {new Date(doc.createdAt).toLocaleDateString()}</span>
-                  </div>
-
-                  {doc.documentFamily && (
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      Family: <span className="font-medium text-[var(--text-primary)]">{doc.documentFamily}</span>
-                    </div>
-                  )}
-
-                  {doc.errorMessage && (
-                    <p className="text-xs text-red-500 mt-1">{doc.errorMessage}</p>
-                  )}
-                </div>
+      {/* Owner-Only Safe Delete PDF Confirmation Modal */}
+      {isOwner && confirmDeleteDoc && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-md w-full rounded-2xl bg-[var(--bg-surface)] border border-red-500/30 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="h-10 w-10 rounded-xl bg-red-500/15 text-red-500 flex items-center justify-center shrink-0">
+                <Trash2 className="h-5 w-5" />
               </div>
-
-              <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenViewer({
-                      id: doc.id,
-                      title: doc.title,
-                      bankName: doc.bankName,
-                      page: 1,
-                    })
-                  }
-                  className="rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold px-3.5 py-2 flex items-center gap-1.5 cursor-pointer transition"
-                >
-                  <Eye className="h-3.5 w-3.5" />
-                  {t.openViewer}
-                </button>
-
-                {isOwner && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedBankId(doc.bankId);
-                        setDocumentFamily(doc.documentFamily || doc.title);
-                        setCategory(doc.category);
-                        setVersionNumber(String((doc.versionNumber || 1) + 1));
-                        setEdition(`Edition v${(doc.versionNumber || 1) + 1}`);
-                        setLifecycleStatus("latest");
-                        window.scrollTo({ top: 0, behavior: "smooth" });
-                      }}
-                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 text-xs font-semibold px-3 py-2 cursor-pointer transition"
-                    >
-                      {t.replaceFile}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={updatingLifecycleId === doc.id}
-                      onClick={() =>
-                        handleToggleLifecycle(
-                          doc,
-                          doc.lifecycleStatus === "latest" ? "archived" : "latest"
-                        )
-                      }
-                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500/50 text-xs font-semibold px-3 py-2 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
-                    >
-                      {updatingLifecycleId === doc.id ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Archive className="h-3.5 w-3.5 text-amber-500" />
-                      )}
-                      {doc.lifecycleStatus === "latest"
-                        ? t.archiveEdition
-                        : t.markAsLatest}
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={reindexingId === doc.id}
-                      onClick={() => handleSafeReindex(doc)}
-                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 text-xs font-semibold px-3 py-2 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition"
-                    >
-                      {reindexingId === doc.id ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-500" />
-                      ) : (
-                        <RefreshCw className="h-3.5 w-3.5 text-teal-500" />
-                      )}
-                      {t.reprocessDoc}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteDoc(doc)}
-                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-red-500/50 hover:text-red-500 p-2 cursor-pointer transition"
-                      title={t.deleteDoc}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </>
-                )}
+              <div className="min-w-0">
+                <h3 className="font-bold text-base text-red-500">
+                  {t.deletePdf}?
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                  This action cannot be undone.
+                </p>
               </div>
             </div>
-          );
-        })}
 
-        {filteredDocuments.length === 0 && (
-          <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-10 text-center text-sm text-[var(--text-secondary)]">
-            {UI_COPY[language].dashboard.noDocsYet}
-          </div>
-        )}
-      </div>
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-1 text-xs">
+              <div className="font-bold text-sm text-[var(--text-primary)] break-words">
+                {confirmDeleteDoc.title}
+              </div>
+              <div className="text-[var(--text-secondary)]">
+                Bank: <strong className="text-[var(--text-primary)]">{confirmDeleteDoc.bankName}</strong> ·{" "}
+                {getShortCategoryLabel(confirmDeleteDoc.category)}
+              </div>
+              <div className="text-[var(--text-secondary)] font-mono">
+                v{confirmDeleteDoc.versionNumber} · {confirmDeleteDoc.edition} ({confirmDeleteDoc.lifecycleStatus.toUpperCase()})
+              </div>
+              <div className="text-[var(--text-secondary)]">
+                {formatBytes(confirmDeleteDoc.fileSizeBytes)} · {confirmDeleteDoc.pageCount} page(s) · {confirmDeleteDoc.chunkCount} chunk(s)
+                {(confirmDeleteDoc.boqItemCount || 0) > 0
+                  ? ` · ${confirmDeleteDoc.boqItemCount} BOQ item(s)`
+                  : ""}
+              </div>
+            </div>
 
-      {/* Owner-Only Delete Confirmation Modal */}
-      {isOwner && confirmDeleteDoc && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="max-w-md w-full rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-6 shadow-2xl space-y-4">
-            <h3 className="font-bold text-lg text-red-500">{confirmDeleteDoc.title}</h3>
-            <p className="text-sm text-[var(--text-secondary)]">{t.deleteConfirm}</p>
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              Only this selected document will be removed, including its private PDF file, page thumbnails/previews, text chunks, vector embeddings, and exclusive BOQ items.{" "}
+              <strong className="text-[var(--text-primary)]">
+                Other documents and archived/latest versions will remain completely intact.
+              </strong>
+            </p>
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
+                disabled={deleting}
                 onClick={() => setConfirmDeleteDoc(null)}
-                className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] text-sm font-medium cursor-pointer"
+                className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] text-xs sm:text-sm font-medium cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -1169,10 +2094,14 @@ export function DocumentsView({
                 type="button"
                 disabled={deleting}
                 onClick={handleDeleteConfirmed}
-                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-sm font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                {deleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {t.deleteDoc}
+                {deleting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {deleting ? "Deleting..." : t.deletePdf}
               </button>
             </div>
           </div>

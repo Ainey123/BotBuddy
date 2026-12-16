@@ -15,6 +15,33 @@ export interface PdfUploadProgress {
   totalPages: number;
   ocrPages: number;
   chunksCreated: number;
+  boqItemCount?: number;
+}
+
+export class DuplicateDocumentError extends Error {
+  readonly duplicate = true;
+  readonly existingDocument?: {
+    id: string;
+    title: string;
+    edition: string;
+    status: string;
+    page_count?: number;
+  };
+
+  constructor(
+    message: string,
+    existingDocument?: {
+      id: string;
+      title: string;
+      edition: string;
+      status: string;
+      page_count?: number;
+    }
+  ) {
+    super(message);
+    this.name = "DuplicateDocumentError";
+    this.existingDocument = existingDocument;
+  }
 }
 
 export function formatBytes(bytes: number): string {
@@ -58,6 +85,7 @@ export async function uploadAndIndexPdf(params: {
   category?: DocumentCategory;
   documentType?: string;
   enableAutoVision?: boolean;
+  precomputedHash?: string;
   onProgress: (p: PdfUploadProgress) => void;
 }): Promise<{
   documentId: string;
@@ -65,6 +93,7 @@ export async function uploadAndIndexPdf(params: {
   totalPages: number;
   ocrPages: number;
   chunksCreated: number;
+  boqItemCount: number;
 }> {
   const { file, userId, bankId, onProgress } = params;
   if (!file.name.toLowerCase().endsWith(".pdf")) {
@@ -93,7 +122,7 @@ export async function uploadAndIndexPdf(params: {
       chunksCreated: 0,
     });
 
-    const fileHash = await computeFileSha256(file);
+    const fileHash = params.precomputedHash || (await computeFileSha256(file));
     const pdfjs = await getPdfJs();
     const fileUrl = URL.createObjectURL(file);
     try {
@@ -135,6 +164,12 @@ export async function uploadAndIndexPdf(params: {
 
     const initData = await initRes.json();
     if (!initRes.ok) {
+      if (initRes.status === 409 && initData.duplicate) {
+        throw new DuplicateDocumentError(
+          initData.error || "This exact PDF is already uploaded for this bank.",
+          initData.existingDocument
+        );
+      }
       throw new Error(initData.error || "Failed to initialize document.");
     }
     createdDocId = initData.document.id as string;
@@ -182,9 +217,14 @@ export async function uploadAndIndexPdf(params: {
     let carrySection: string | null = null;
     // Cap auto-Vision pages per upload to respect Gemini free-tier RPM/RPD cleanly;
     // users can run on-demand Vision AI on any extra page directly in the PDF viewer or chat!
-    let autoVisionBudget = enableAutoVision ? 12 : 0;
+    let autoVisionBudget = enableAutoVision
+      ? params.category === "boq"
+        ? 25
+        : 12
+      : 0;
     let totalOcr = 0;
     let totalChunks = 0;
+    let totalBoqItems = 0;
 
     for (let start = 1; start <= totalPages; start += BATCH_SIZE) {
       const end = Math.min(totalPages, start + BATCH_SIZE - 1);
@@ -228,6 +268,7 @@ export async function uploadAndIndexPdf(params: {
       let batchData: {
         ocrPagesCount?: number;
         chunkCount?: number;
+        boqItemCount?: number;
         error?: string;
         retryAfterSeconds?: number;
       } = {};
@@ -273,14 +314,16 @@ export async function uploadAndIndexPdf(params: {
 
       totalOcr = batchData.ocrPagesCount ?? totalOcr;
       totalChunks = batchData.chunkCount ?? totalChunks;
+      totalBoqItems = batchData.boqItemCount ?? totalBoqItems;
 
       onProgress({
-        stage: `Indexed ${end} / ${totalPages} pages (${totalOcr} Vision/OCR, ${totalChunks} chunks)`,
+        stage: `Indexed ${end} / ${totalPages} pages (${totalOcr} Vision/OCR, ${totalChunks} chunks${totalBoqItems > 0 ? `, ${totalBoqItems} BOQ items` : ""})`,
         percent: 35 + Math.round((end / totalPages) * 63),
         pagesDone: end,
         totalPages,
         ocrPages: totalOcr,
         chunksCreated: totalChunks,
+        boqItemCount: totalBoqItems,
       });
     }
 
@@ -291,6 +334,7 @@ export async function uploadAndIndexPdf(params: {
       totalPages,
       ocrPages: totalOcr,
       chunksCreated: totalChunks,
+      boqItemCount: totalBoqItems,
     });
 
     return {
@@ -299,6 +343,7 @@ export async function uploadAndIndexPdf(params: {
       totalPages,
       ocrPages: totalOcr,
       chunksCreated: totalChunks,
+      boqItemCount: totalBoqItems,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : "Upload failed.";
