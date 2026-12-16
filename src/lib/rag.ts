@@ -1,7 +1,15 @@
 import { getCachedQueryEmbeddingLiteral } from "@/lib/cache";
 import { query } from "@/lib/db";
 import { EMBEDDING_MODEL } from "@/lib/gemini";
-import type { Citation, PageSearchResult, VisualRegion } from "@/types/botbuddy";
+import type {
+  BoqItemRecord,
+  Citation,
+  ConversationMode,
+  DocumentCategory,
+  DocumentLifecycleStatus,
+  PageSearchResult,
+  VisualRegion,
+} from "@/types/botbuddy";
 
 export interface RetrievedPassage {
   chunkId: string;
@@ -24,7 +32,7 @@ const ROMAN_URDU_EXPANSIONS: Array<[RegExp, string]> = [
   [/\b(?:hawa|ac|cooling)\b/gi, "hvac air conditioning ventilation mep"],
   [/\b(?:material|sama?an|cheez(?:ain|ein)?)\b/gi, "material board specification finish corian laminate tile granite marble"],
   [/\b(?:hall|kamra|room)\b/gi, "banking hall lobby area room layout"],
-  [/\b(?:fees?|charges?|rate)\b/gi, "fee schedule charges tariff"],
+  [/\b(?:fees?|charges?|rate|qimat|kharcha|kitna|total|taadad|miqdar)\b/gi, "boq quantity rate total amount unit cost schedule"],
 ];
 
 function buildKeywordQuery(rawQuery: string): string {
@@ -100,7 +108,12 @@ interface CandidateRow {
   visual_regions: VisualRegion[] | null;
   document_id: string;
   document_title: string;
+  document_family: string | null;
   edition: string;
+  version_number: number;
+  publication_date: Date | string | null;
+  lifecycle_status: DocumentLifecycleStatus;
+  category: DocumentCategory;
   bank_id: string;
   bank_name: string;
   score: number;
@@ -122,15 +135,28 @@ const PAGE_SELECT_COLS = `
   p.visual_regions,
   d.id AS document_id,
   d.title AS document_title,
+  d.document_family,
   d.edition,
+  d.version_number,
+  d.publication_date,
+  d.lifecycle_status,
+  d.category,
   b.id AS bank_id,
   b.name AS bank_name
 `;
+
+function formatDateOnly(val: Date | string | null): string | null {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  return String(val).slice(0, 10);
+}
 
 async function retrieveForScope(params: {
   userId: string;
   bankId: string;
   documentId?: string | null;
+  latestOnly?: boolean;
+  categoryFilter?: string | null;
   question: string;
   vectorLiteralPromise: Promise<{ vectorLiteral: string; cacheHit: boolean }>;
   limit: number;
@@ -138,16 +164,39 @@ async function retrieveForScope(params: {
   const ftsQuery = buildKeywordQuery(params.question);
   const targets = detectExplicitTargets(params.question);
 
-  const scopeFilter = params.documentId
-    ? `AND c.bank_id = $2 AND c.document_id = $3`
-    : `AND c.bank_id = $2`;
+  const scopeClauses: string[] = [
+    "c.user_id = $1",
+    "c.bank_id = $2",
+    "d.status IN ('ready', 'processing')",
+    "d.is_approved = TRUE",
+  ];
+  const baseParams: unknown[] = [params.userId, params.bankId];
 
-  const baseParams: unknown[] = params.documentId
-    ? [params.userId, params.bankId, params.documentId]
-    : [params.userId, params.bankId];
+  if (params.documentId) {
+    baseParams.push(params.documentId);
+    scopeClauses.push(`c.document_id = $${baseParams.length}`);
+  } else if (params.latestOnly) {
+    // Strictly isolate Latest approved editions — never mix archived older versions!
+    scopeClauses.push(`d.lifecycle_status = 'latest'`);
+  }
 
-  // Run Vector (chained on cached/fresh query embedding), Full-Text Search,
-  // and Direct Page/Section lookups ALL IN PARALLEL!
+  if (params.categoryFilter && params.categoryFilter !== "all") {
+    if (params.categoryFilter === "manuals") {
+      scopeClauses.push(
+        `d.category IN ('architectural_manual', 'electrical_manual')`
+      );
+    } else if (params.categoryFilter === "specs_drawings") {
+      scopeClauses.push(
+        `d.category IN ('technical_spec', 'material_spec', 'furniture_spec', 'construction_drawing')`
+      );
+    } else {
+      baseParams.push(params.categoryFilter);
+      scopeClauses.push(`d.category = $${baseParams.length}`);
+    }
+  }
+
+  const wherePrefix = scopeClauses.join(" AND ");
+
   const vectorPromise: Promise<CandidateRow[]> = params.vectorLiteralPromise.then(
     async ({ vectorLiteral }) => {
       const vecParamIndex = baseParams.length + 1;
@@ -162,10 +211,8 @@ async function retrieveForScope(params: {
         JOIN botbuddy_banks b ON b.id = c.bank_id
         LEFT JOIN botbuddy_document_pages p
           ON p.document_id = c.document_id AND p.page_number = c.page_number
-        WHERE c.user_id = $1
+        WHERE ${wherePrefix}
           AND e.model = $${modelParamIndex}
-          AND d.status IN ('ready', 'processing')
-          ${scopeFilter}
         ORDER BY e.embedding <=> $${vecParamIndex}::vector ASC
         LIMIT 20
       `;
@@ -191,9 +238,7 @@ async function retrieveForScope(params: {
             JOIN botbuddy_banks b ON b.id = c.bank_id
             LEFT JOIN botbuddy_document_pages p
               ON p.document_id = c.document_id AND p.page_number = c.page_number
-            WHERE c.user_id = $1
-              AND d.status IN ('ready', 'processing')
-              ${scopeFilter}
+            WHERE ${wherePrefix}
               AND c.search_vector @@ websearch_to_tsquery('english', $${ftsParamIndex})
             ORDER BY score DESC
             LIMIT 20
@@ -242,9 +287,7 @@ async function retrieveForScope(params: {
             JOIN botbuddy_banks b ON b.id = c.bank_id
             LEFT JOIN botbuddy_document_pages p
               ON p.document_id = c.document_id AND p.page_number = c.page_number
-            WHERE c.user_id = $1
-              AND d.status IN ('ready', 'processing')
-              ${scopeFilter}
+            WHERE ${wherePrefix}
               AND (${conds.join(" OR ")})
             ORDER BY c.page_number ASC, c.chunk_index ASC
             LIMIT 10
@@ -260,7 +303,6 @@ async function retrieveForScope(params: {
     directPromise,
   ]);
 
-  // Reciprocal Rank Fusion (RRF)
   const fused = new Map<
     string,
     { row: CandidateRow; rrfScore: number; vectorScore: number }
@@ -288,7 +330,6 @@ async function retrieveForScope(params: {
   addRanked(directRows, 1.35, false);
 
   const sorted = Array.from(fused.values()).sort((a, b) => b.rrfScore - a.rrfScore);
-
   const hasKeywordOrDirect = ftsRows.length > 0 || directRows.length > 0;
   const minVectorThreshold = hasKeywordOrDirect ? 0.16 : 0.24;
 
@@ -322,7 +363,12 @@ async function retrieveForScope(params: {
       citation: {
         documentId: item.row.document_id,
         documentTitle: item.row.document_title,
+        documentFamily: item.row.document_family,
         edition: item.row.edition,
+        versionNumber: item.row.version_number,
+        publicationDate: formatDateOnly(item.row.publication_date),
+        lifecycleStatus: item.row.lifecycle_status,
+        category: item.row.category,
         bankId: item.row.bank_id,
         bankName: item.row.bank_name,
         pageNumber: item.row.page_number,
@@ -332,7 +378,6 @@ async function retrieveForScope(params: {
         hasVisualContent: Boolean(item.row.has_visual_content),
         excerpt: item.row.content.slice(0, 260).replace(/\s+/g, " ").trim(),
         score: Number((item.vectorScore || item.rrfScore * 20).toFixed(3)),
-        // Serve page previews strictly via authorized server route (never expose Blob URLs!)
         thumbnailUrl: hasPreview
           ? `/api/documents/${item.row.document_id}/pages/${item.row.page_number}/image?variant=thumb`
           : null,
@@ -351,16 +396,149 @@ async function retrieveForScope(params: {
   return selected;
 }
 
+/**
+ * Retrieves structured BOQ rows strictly within the selected bank / document scope
+ * so quantity, unit, rate, total, and BOQ-vs-Manual answers use exact numbers.
+ */
+export async function retrieveBoqItemsForScope(params: {
+  userId: string;
+  bankId: string;
+  documentIds?: string[];
+  latestOnly?: boolean;
+  question: string;
+  limit?: number;
+}): Promise<BoqItemRecord[]> {
+  const limit = Math.min(40, Math.max(5, params.limit ?? 30));
+  const where: string[] = [
+    "i.user_id = $1",
+    "i.bank_id = $2",
+    "d.status IN ('ready', 'processing')",
+    "d.is_approved = TRUE",
+  ];
+  const sqlParams: unknown[] = [params.userId, params.bankId];
+
+  if (params.documentIds && params.documentIds.length > 0) {
+    sqlParams.push(params.documentIds);
+    where.push(`i.document_id = ANY($${sqlParams.length}::uuid[])`);
+  } else if (params.latestOnly) {
+    where.push(`d.lifecycle_status = 'latest'`);
+  }
+
+  const kw = buildKeywordQuery(params.question);
+  const isSummaryQuery =
+    /\b(all|total|sum|summary|calculate|grand|compare|boq|items?|list|complete|entire|sab|tamam|kul|kitna)\b/i.test(
+      params.question
+    );
+
+  // If searching for specific BOQ items, rank by full-text relevance first; for totals/comparison return full table items cleanly
+  if (kw && !isSummaryQuery) {
+    sqlParams.push(kw, limit);
+    const ftsRes = await query<{
+      id: string;
+      document_id: string;
+      document_title: string;
+      edition: string;
+      page_number: number;
+      row_index: number;
+      section_heading: string | null;
+      item_no: string | null;
+      description: string;
+      unit: string | null;
+      quantity: string | null;
+      rate: string | null;
+      total: string | null;
+      raw_row: string;
+    }>(
+      `SELECT i.*, d.title AS document_title, d.edition
+       FROM botbuddy_boq_items i
+       JOIN botbuddy_documents d ON d.id = i.document_id
+       WHERE ${where.join(" AND ")}
+         AND i.search_vector @@ websearch_to_tsquery('english', $${sqlParams.length - 1})
+       ORDER BY ts_rank_cd(i.search_vector, websearch_to_tsquery('english', $${sqlParams.length - 1})) DESC,
+                i.page_number ASC, i.row_index ASC
+       LIMIT $${sqlParams.length}`,
+      sqlParams
+    ).catch(() => ({ rows: [] }));
+
+    if (ftsRes.rows.length > 0) {
+      return ftsRes.rows.map(mapBoqRow);
+    }
+    sqlParams.splice(-2, 2);
+  }
+
+  sqlParams.push(limit);
+  const allRes = await query<{
+    id: string;
+    document_id: string;
+    document_title: string;
+    edition: string;
+    page_number: number;
+    row_index: number;
+    section_heading: string | null;
+    item_no: string | null;
+    description: string;
+    unit: string | null;
+    quantity: string | null;
+    rate: string | null;
+    total: string | null;
+    raw_row: string;
+  }>(
+    `SELECT i.*, d.title AS document_title, d.edition
+     FROM botbuddy_boq_items i
+     JOIN botbuddy_documents d ON d.id = i.document_id
+     WHERE ${where.join(" AND ")}
+     ORDER BY i.page_number ASC, i.row_index ASC
+     LIMIT $${sqlParams.length}`,
+    sqlParams
+  );
+
+  return allRes.rows.map(mapBoqRow);
+}
+
+function mapBoqRow(r: {
+  id: string;
+  document_id: string;
+  document_title: string;
+  edition: string;
+  page_number: number;
+  row_index: number;
+  section_heading: string | null;
+  item_no: string | null;
+  description: string;
+  unit: string | null;
+  quantity: string | null;
+  rate: string | null;
+  total: string | null;
+  raw_row: string;
+}): BoqItemRecord {
+  return {
+    id: r.id,
+    documentId: r.document_id,
+    documentTitle: r.document_title,
+    edition: r.edition,
+    pageNumber: r.page_number,
+    rowIndex: r.row_index,
+    sectionHeading: r.section_heading,
+    itemNo: r.item_no,
+    description: r.description,
+    unit: r.unit,
+    quantity: r.quantity !== null ? Number(r.quantity) : null,
+    rate: r.rate !== null ? Number(r.rate) : null,
+    total: r.total !== null ? Number(r.total) : null,
+    rawRow: r.raw_row,
+  };
+}
+
 export async function retrieveEvidenceForChat(params: {
   userId: string;
-  mode: "single_bank" | "single_document" | "compare_documents" | "compare_banks";
+  mode: ConversationMode;
   bankId: string;
   compareBankId?: string | null;
   documentId?: string | null;
   compareDocumentId?: string | null;
+  categoryFilter?: string | null;
   question: string;
-}): Promise<RetrievedPassage[]> {
-  // Single shared promise — FTS & Direct lookups run immediately in parallel with embedding!
+}): Promise<{ passages: RetrievedPassage[]; boqItems: BoqItemRecord[] }> {
   const vectorLiteralPromise = getCachedQueryEmbeddingLiteral(params.question);
 
   if (params.mode === "compare_banks" && params.compareBankId) {
@@ -368,6 +546,8 @@ export async function retrieveEvidenceForChat(params: {
       retrieveForScope({
         userId: params.userId,
         bankId: params.bankId,
+        latestOnly: true,
+        categoryFilter: params.categoryFilter,
         question: params.question,
         vectorLiteralPromise,
         limit: 6,
@@ -375,20 +555,22 @@ export async function retrieveEvidenceForChat(params: {
       retrieveForScope({
         userId: params.userId,
         bankId: params.compareBankId,
+        latestOnly: true,
+        categoryFilter: params.categoryFilter,
         question: params.question,
         vectorLiteralPromise,
         limit: 6,
       }),
     ]);
-    return [...bankA, ...bankB];
+    return { passages: [...bankA, ...bankB], boqItems: [] };
   }
 
   if (
-    params.mode === "compare_documents" &&
+    (params.mode === "compare_documents" || params.mode === "compare_boq_manual") &&
     params.documentId &&
     params.compareDocumentId
   ) {
-    const [docA, docB] = await Promise.all([
+    const [docA, docB, boqItems] = await Promise.all([
       retrieveForScope({
         userId: params.userId,
         bankId: params.bankId,
@@ -405,18 +587,42 @@ export async function retrieveEvidenceForChat(params: {
         vectorLiteralPromise,
         limit: 6,
       }),
+      retrieveBoqItemsForScope({
+        userId: params.userId,
+        bankId: params.bankId,
+        documentIds: [params.documentId, params.compareDocumentId],
+        question: params.question,
+        limit: 35,
+      }),
     ]);
-    return [...docA, ...docB];
+    return { passages: [...docA, ...docB], boqItems };
   }
 
-  return retrieveForScope({
-    userId: params.userId,
-    bankId: params.bankId,
-    documentId: params.mode === "single_document" ? params.documentId : null,
-    question: params.question,
-    vectorLiteralPromise,
-    limit: 8,
-  });
+  const latestOnly = params.mode === "latest_version";
+  const singleDocId = params.mode === "single_document" ? params.documentId : null;
+
+  const [passages, boqItems] = await Promise.all([
+    retrieveForScope({
+      userId: params.userId,
+      bankId: params.bankId,
+      documentId: singleDocId,
+      latestOnly,
+      categoryFilter: params.categoryFilter,
+      question: params.question,
+      vectorLiteralPromise,
+      limit: 8,
+    }),
+    retrieveBoqItemsForScope({
+      userId: params.userId,
+      bankId: params.bankId,
+      documentIds: singleDocId ? [singleDocId] : undefined,
+      latestOnly,
+      question: params.question,
+      limit: 30,
+    }),
+  ]);
+
+  return { passages, boqItems };
 }
 
 export async function searchDocuments(params: {
@@ -424,12 +630,18 @@ export async function searchDocuments(params: {
   queryText: string;
   bankId?: string | null;
   documentId?: string | null;
+  category?: string | null;
+  lifecycleStatus?: string | null;
   pageNumber?: number | null;
   sectionFilter?: string | null;
   limit?: number;
 }): Promise<PageSearchResult[]> {
   const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
-  const filters: string[] = ["p.user_id = $1", "d.status IN ('ready', 'processing')"];
+  const filters: string[] = [
+    "p.user_id = $1",
+    "d.status IN ('ready', 'processing')",
+    "d.is_approved = TRUE",
+  ];
   const sqlParams: unknown[] = [params.userId];
 
   if (params.bankId) {
@@ -439,6 +651,14 @@ export async function searchDocuments(params: {
   if (params.documentId) {
     sqlParams.push(params.documentId);
     filters.push(`p.document_id = $${sqlParams.length}`);
+  }
+  if (params.category && params.category !== "all") {
+    sqlParams.push(params.category);
+    filters.push(`d.category = $${sqlParams.length}`);
+  }
+  if (params.lifecycleStatus && params.lifecycleStatus !== "all") {
+    sqlParams.push(params.lifecycleStatus);
+    filters.push(`d.lifecycle_status = $${sqlParams.length}`);
   }
   if (params.pageNumber) {
     sqlParams.push(params.pageNumber);
@@ -458,6 +678,9 @@ export async function searchDocuments(params: {
       document_id: string;
       document_title: string;
       edition: string;
+      version_number: number;
+      lifecycle_status: DocumentLifecycleStatus;
+      category: DocumentCategory;
       bank_id: string;
       bank_name: string;
       page_number: number;
@@ -471,6 +694,9 @@ export async function searchDocuments(params: {
         d.id AS document_id,
         d.title AS document_title,
         d.edition,
+        d.version_number,
+        d.lifecycle_status,
+        d.category,
         b.id AS bank_id,
         b.name AS bank_name,
         p.page_number,
@@ -483,7 +709,7 @@ export async function searchDocuments(params: {
       JOIN botbuddy_documents d ON d.id = p.document_id
       JOIN botbuddy_banks b ON b.id = p.bank_id
       WHERE ${filters.join(" AND ")}
-      ORDER BY p.page_number ASC
+      ORDER BY d.version_number DESC, p.page_number ASC
       LIMIT $${sqlParams.length}`,
       sqlParams
     );
@@ -492,6 +718,9 @@ export async function searchDocuments(params: {
       documentId: r.document_id,
       documentTitle: r.document_title,
       edition: r.edition,
+      versionNumber: r.version_number,
+      lifecycleStatus: r.lifecycle_status,
+      category: r.category,
       bankId: r.bank_id,
       bankName: r.bank_name,
       pageNumber: r.page_number,
@@ -519,6 +748,9 @@ export async function searchDocuments(params: {
     document_id: string;
     document_title: string;
     edition: string;
+    version_number: number;
+    lifecycle_status: DocumentLifecycleStatus;
+    category: DocumentCategory;
     bank_id: string;
     bank_name: string;
     page_number: number;
@@ -533,6 +765,9 @@ export async function searchDocuments(params: {
       d.id AS document_id,
       d.title AS document_title,
       d.edition,
+      d.version_number,
+      d.lifecycle_status,
+      d.category,
       b.id AS bank_id,
       b.name AS bank_name,
       p.page_number,
@@ -573,6 +808,9 @@ export async function searchDocuments(params: {
       documentId: r.document_id,
       documentTitle: r.document_title,
       edition: r.edition,
+      versionNumber: r.version_number,
+      lifecycleStatus: r.lifecycle_status,
+      category: r.category,
       bankId: r.bank_id,
       bankName: r.bank_name,
       pageNumber: r.page_number,

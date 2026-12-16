@@ -194,14 +194,14 @@ async function benchmark() {
   console.log(`Gemini embedTexts(query): ${Date.now() - te0} ms`);
 
   const tr0 = Date.now();
-  const passages = await retrieveEvidenceForChat({
+  const { passages, boqItems } = await retrieveEvidenceForChat({
     userId,
     mode: "single_bank",
     bankId: ubl.id,
     question: "What materials are on the Material Board on page 7?",
   });
   console.log(
-    `retrieveEvidenceForChat (total): ${Date.now() - tr0} ms | passages=${passages.length}`
+    `retrieveEvidenceForChat (total): ${Date.now() - tr0} ms | passages=${passages.length} | boqItems=${boqItems.length}`
   );
 }
 

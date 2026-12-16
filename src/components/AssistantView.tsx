@@ -5,48 +5,60 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   AlertTriangle,
+  AudioLines,
   Bot,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
   Eye,
+  FileAudio,
   FileText,
   FileUp,
   GitCompare,
   Image as ImageIcon,
   Loader2,
+  Mic,
   Paperclip,
   Plus,
   RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   User,
+  Volume2,
+  VolumeX,
+  X,
   Zap,
   ZoomIn,
 } from "lucide-react";
 import { PageImageLightbox } from "@/components/PageImageLightbox";
 import { UI_COPY } from "@/lib/i18n";
 import { getPdfJs, renderPdfPageToDataUrl } from "@/lib/pdf-client";
+import {
+  isSpeechSynthesisSupported,
+  speakAnswer,
+  stopSpeaking,
+} from "@/lib/speech";
 import { uploadAndIndexPdf, type PdfUploadProgress } from "@/lib/upload-pdf-client";
 import type {
   BankRecord,
   Citation,
+  ConversationMode,
   ConversationRecord,
   DocumentRecord,
   Language,
   MessageRecord,
 } from "@/types/botbuddy";
 
-type ChatMode = "single_bank" | "single_document" | "compare_documents" | "compare_banks";
-
 interface AssistantViewProps {
   userId: string;
   banks: BankRecord[];
   documents: DocumentRecord[];
   language: Language;
+  isOwner: boolean;
   onLanguageChange: (lang: Language) => void;
   activeBankId: string;
   onActiveBankChange: (bankId: string) => void;
@@ -64,11 +76,24 @@ interface AssistantViewProps {
   }) => void;
 }
 
+function formatDocOptionLabel(d: DocumentRecord): string {
+  const statusTag = d.lifecycleStatus === "latest" ? "[LATEST]" : `[${d.lifecycleStatus.toUpperCase()}]`;
+  const catTag = d.category === "boq" ? "BOQ" : "";
+  return `${statusTag}${catTag ? ` [${catTag}]` : ""} ${d.title} (v${d.versionNumber} · ${d.edition})`;
+}
+
+function formatSeconds(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 export function AssistantView({
   userId,
   banks,
   documents,
   language,
+  isOwner,
   onLanguageChange,
   activeBankId,
   onActiveBankChange,
@@ -82,9 +107,21 @@ export function AssistantView({
 }: AssistantViewProps) {
   const t = UI_COPY[language].assistant;
   const endRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const directFileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioUploadInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [mode, setMode] = useState<ChatMode>(activeConversation?.mode || "single_bank");
+  // Voice recording refs
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const cancelRecordingFlagRef = useRef<boolean>(false);
+
+  const [mode, setMode] = useState<ConversationMode>(
+    activeConversation?.mode || "latest_version"
+  );
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [selectedDocId, setSelectedDocId] = useState<string>(
     activeConversation?.documentId || ""
   );
@@ -103,7 +140,16 @@ export function AssistantView({
   const [lightboxCitation, setLightboxCitation] = useState<Citation | null>(null);
   const [expandedGalleryMsgIds, setExpandedGalleryMsgIds] = useState<Record<string, boolean>>({});
 
-  // Direct inline PDF upload inside chatbot
+  // Voice Input (Recording + Audio Upload -> Editable Transcript Review)
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [transcribingAudio, setTranscribingAudio] = useState(false);
+  const [transcriptReviewNote, setTranscriptReviewNote] = useState<string | null>(null);
+
+  // Voice Output (Free browser Web Speech API TTS)
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+
+  // Owner-only direct inline PDF upload
   const [uploadingPdf, setUploadingPdf] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<PdfUploadProgress | null>(null);
   const [uploadSuccessMsg, setUploadSuccessMsg] = useState<string | null>(null);
@@ -112,8 +158,30 @@ export function AssistantView({
   const currentBank = banks.find((b) => b.id === currentBankId) || null;
 
   const bankDocs = useMemo(
-    () => documents.filter((d) => d.bankId === currentBankId && d.status !== "failed"),
+    () =>
+      documents
+        .filter((d) => d.bankId === currentBankId && d.status !== "failed" && d.isApproved)
+        .sort((a, b) => {
+          if (a.lifecycleStatus === "latest" && b.lifecycleStatus !== "latest") return -1;
+          if (b.lifecycleStatus === "latest" && a.lifecycleStatus !== "latest") return 1;
+          return (b.versionNumber || 1) - (a.versionNumber || 1);
+        }),
     [documents, currentBankId]
+  );
+
+  const latestBankDocs = useMemo(
+    () => bankDocs.filter((d) => d.lifecycleStatus === "latest"),
+    [bankDocs]
+  );
+
+  const bankBoqDocs = useMemo(
+    () => bankDocs.filter((d) => d.category === "boq"),
+    [bankDocs]
+  );
+
+  const bankManualDocs = useMemo(
+    () => bankDocs.filter((d) => d.category !== "boq"),
+    [bankDocs]
   );
 
   const otherBanks = useMemo(
@@ -121,15 +189,31 @@ export function AssistantView({
     [banks, currentBankId]
   );
 
-  // Derive valid effective selections without cascading setState effects
+  // Derive valid effective selections cleanly without cascading setState effects
   const effectiveDocId = useMemo(() => {
+    if (mode === "compare_boq_manual") {
+      const pool = bankBoqDocs.length > 0 ? bankBoqDocs : bankDocs;
+      if (selectedDocId && pool.some((d) => d.id === selectedDocId)) {
+        return selectedDocId;
+      }
+      return pool[0]?.id || "";
+    }
     if (selectedDocId && bankDocs.some((d) => d.id === selectedDocId)) {
       return selectedDocId;
     }
     return bankDocs[0]?.id || "";
-  }, [selectedDocId, bankDocs]);
+  }, [mode, selectedDocId, bankDocs, bankBoqDocs]);
 
   const effectiveCompareDocId = useMemo(() => {
+    if (mode === "compare_boq_manual") {
+      const pool = (bankManualDocs.length > 0 ? bankManualDocs : bankDocs).filter(
+        (d) => d.id !== effectiveDocId
+      );
+      if (compareDocId && pool.some((d) => d.id === compareDocId)) {
+        return compareDocId;
+      }
+      return pool[0]?.id || "";
+    }
     if (
       compareDocId &&
       compareDocId !== effectiveDocId &&
@@ -138,7 +222,7 @@ export function AssistantView({
       return compareDocId;
     }
     return bankDocs.find((d) => d.id !== effectiveDocId)?.id || "";
-  }, [compareDocId, effectiveDocId, bankDocs]);
+  }, [mode, compareDocId, effectiveDocId, bankDocs, bankManualDocs]);
 
   const effectiveCompareBankId = useMemo(() => {
     if (compareBankId && otherBanks.some((b) => b.id === compareBankId)) {
@@ -150,6 +234,208 @@ export function AssistantView({
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, sending]);
+
+  // Clean up speech synthesis & microphone stream on unmount
+  useEffect(() => {
+    return () => {
+      stopSpeaking();
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      }
+    };
+  }, []);
+
+  async function transcribeAudioBlob(blob: Blob, filename: string) {
+    setError(null);
+    setTranscribingAudio(true);
+    setTranscriptReviewNote(null);
+    try {
+      if (blob.size === 0) {
+        throw new Error("Recorded audio was empty. Please speak clearly and try again.");
+      }
+      if (blob.size > 10 * 1024 * 1024) {
+        throw new Error("Audio exceeds the 10 MB Gemini Free-Tier limit.");
+      }
+      const fd = new FormData();
+      fd.append("audio", blob, filename);
+      fd.append("language", language);
+
+      const res = await fetch("/api/audio/transcribe", {
+        method: "POST",
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Audio transcription failed.");
+      }
+
+      const transcript = String(data.transcript || "").trim();
+      if (!transcript) {
+        setError(
+          language === "ur"
+            ? "Audio mein koi wazeh speech nahi mili. Dobara koshish karein."
+            : "No clear speech detected in the audio. Please try again."
+        );
+        return;
+      }
+
+      // Let user review & edit before sending (never auto-send!)
+      setInput((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
+      setTranscriptReviewNote(
+        data.notes
+          ? `${t.reviewTranscriptBanner} (${data.notes})`
+          : t.reviewTranscriptBanner
+      );
+      setTimeout(() => inputRef.current?.focus(), 60);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Unable to transcribe voice recording."
+      );
+    } finally {
+      setTranscribingAudio(false);
+    }
+  }
+
+  async function handleStartRecording() {
+    setError(null);
+    setTranscriptReviewNote(null);
+    if (
+      typeof window === "undefined" ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      setError(
+        language === "ur"
+          ? "Aap ke browser mein microphone recording support nahi hai. Audio file upload button istemal karein."
+          : "Microphone recording is not supported in this browser. Use the audio upload button instead."
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const candidateMimes = [
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/mp4",
+        "audio/ogg;codecs=opus",
+        "audio/ogg",
+      ];
+      const chosenMime =
+        candidateMimes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+      cancelRecordingFlagRef.current = false;
+
+      recorder.ondataavailable = (evt) => {
+        if (evt.data && evt.data.size > 0) {
+          audioChunksRef.current.push(evt.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        if (recordTimerRef.current) {
+          clearInterval(recordTimerRef.current);
+          recordTimerRef.current = null;
+        }
+        stream.getTracks().forEach((tr) => tr.stop());
+        mediaStreamRef.current = null;
+        setIsRecording(false);
+        setRecordingSeconds(0);
+
+        if (cancelRecordingFlagRef.current) {
+          audioChunksRef.current = [];
+          return;
+        }
+
+        const mime = recorder.mimeType || chosenMime || "audio/webm";
+        const ext = mime.includes("mp4")
+          ? "m4a"
+          : mime.includes("ogg")
+          ? "ogg"
+          : "webm";
+        const blob = new Blob(audioChunksRef.current, { type: mime });
+        audioChunksRef.current = [];
+        void transcribeAudioBlob(blob, `voice-question.${ext}`);
+      };
+
+      recorder.start(250);
+      setIsRecording(true);
+      setRecordingSeconds(0);
+      recordTimerRef.current = setInterval(() => {
+        setRecordingSeconds((prev) => {
+          if (prev >= 119) {
+            recorder.stop();
+            return 120;
+          }
+          return prev + 1;
+        });
+      }, 1000);
+    } catch {
+      setError(
+        language === "ur"
+          ? "Microphone permission deny ho gayi. Browser settings mein mic allow karein ya audio file upload karein."
+          : "Microphone access was denied. Allow microphone access or upload an audio file instead."
+      );
+    }
+  }
+
+  function handleStopRecording(cancel = false) {
+    cancelRecordingFlagRef.current = cancel;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    } else {
+      if (recordTimerRef.current) {
+        clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((tr) => tr.stop());
+        mediaStreamRef.current = null;
+      }
+      setIsRecording(false);
+      setRecordingSeconds(0);
+    }
+  }
+
+  async function handleAudioFilePicked(file: File | null) {
+    if (!file) return;
+    await transcribeAudioBlob(file, file.name);
+    if (audioUploadInputRef.current) {
+      audioUploadInputRef.current.value = "";
+    }
+  }
+
+  function handleToggleSpeak(msg: MessageRecord) {
+    if (speakingMsgId === msg.id) {
+      stopSpeaking();
+      setSpeakingMsgId(null);
+      return;
+    }
+    setError(null);
+    const started = speakAnswer({
+      text: msg.content,
+      language: msg.language || language,
+      onStart: () => setSpeakingMsgId(msg.id),
+      onEnd: () => setSpeakingMsgId((prev) => (prev === msg.id ? null : prev)),
+      onError: (errMsg) => {
+        setSpeakingMsgId(null);
+        setError(errMsg);
+      },
+    });
+    if (!started) {
+      setSpeakingMsgId(null);
+    }
+  }
 
   async function sendQuestion(
     questionText: string,
@@ -171,11 +457,21 @@ export function AssistantView({
       setError("Please select a second bank to compare.");
       return;
     }
-    if (mode === "compare_documents" && (!effectiveDocId || !effectiveCompareDocId)) {
-      setError("Upload at least two documents/editions under this bank to compare.");
+    if (
+      (mode === "compare_documents" || mode === "compare_boq_manual") &&
+      (!effectiveDocId || !effectiveCompareDocId)
+    ) {
+      setError(
+        mode === "compare_boq_manual"
+          ? "This bank needs both a BOQ document and a Bank Manual/Spec uploaded to compare."
+          : "This bank needs at least two uploaded editions/documents to compare."
+      );
       return;
     }
 
+    stopSpeaking();
+    setSpeakingMsgId(null);
+    setTranscriptReviewNote(null);
     setError(null);
     setSending(true);
 
@@ -216,11 +512,19 @@ export function AssistantView({
           bankId: currentBankId,
           compareBankId: mode === "compare_banks" ? effectiveCompareBankId : null,
           documentId:
-            mode === "single_document" || mode === "compare_documents"
+            mode === "single_document" ||
+            mode === "compare_documents" ||
+            mode === "compare_boq_manual"
               ? effectiveDocId || null
               : null,
           compareDocumentId:
-            mode === "compare_documents" ? effectiveCompareDocId || null : null,
+            mode === "compare_documents" || mode === "compare_boq_manual"
+              ? effectiveCompareDocId || null
+              : null,
+          categoryFilter:
+            mode === "latest_version" || mode === "single_bank"
+              ? categoryFilter
+              : "all",
           mode,
           language,
           question: trimmed,
@@ -369,7 +673,7 @@ export function AssistantView({
   }
 
   async function handleDirectPdfSelected(file: File | null) {
-    if (!file || !currentBankId || uploadingPdf) return;
+    if (!isOwner || !file || !currentBankId || uploadingPdf) return;
     setError(null);
     setUploadSuccessMsg(null);
     setUploadingPdf(true);
@@ -384,8 +688,8 @@ export function AssistantView({
       setSelectedDocId(result.documentId);
       setUploadSuccessMsg(
         language === "ur"
-          ? `"${result.title}" (${result.totalPages} pages) upload aur index ho gaya hai! Ab aap seedha sawal pooch sakte hain.`
-          : `"${result.title}" (${result.totalPages} pages, ${result.ocrPages} Vision/OCR) is ready! Ask any question below.`
+          ? `"${result.title}" (${result.totalPages} pages) upload aur index ho gaya hai!`
+          : `"${result.title}" (${result.totalPages} pages, ${result.ocrPages} Vision/OCR) is ready!`
       );
       await onRefreshWorkspace();
     } catch (err) {
@@ -399,12 +703,16 @@ export function AssistantView({
   }
 
   function handleNewChat() {
+    stopSpeaking();
+    setSpeakingMsgId(null);
     onConversationChange(null);
     onMessagesChange([]);
     setError(null);
   }
 
   async function handleClearChat() {
+    stopSpeaking();
+    setSpeakingMsgId(null);
     if (activeConversation) {
       await fetch(`/api/conversations/${activeConversation.id}`, {
         method: "PATCH",
@@ -422,12 +730,11 @@ export function AssistantView({
       setCopiedId(msg.id);
       setTimeout(() => setCopiedId(null), 1800);
     } catch {
-      // Ignore clipboard failures in restricted environments
+      // Ignore clipboard failures
     }
   }
 
   async function handleRegenerate(assistantIndex: number) {
-    // Find the nearest preceding user prompt
     for (let i = assistantIndex - 1; i >= 0; i--) {
       if (messages[i].role === "user") {
         await sendQuestion(messages[i].content, { regenerate: true });
@@ -455,7 +762,7 @@ export function AssistantView({
       );
       pdfDoc.destroy?.();
 
-      // Persist Vision OCR on that page too
+      // Run Vision analysis (persists if owner, read-only live inspection if public visitor)
       await fetch(`/api/documents/${citation.documentId}/pages/${citation.pageNumber}/vision`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -464,8 +771,8 @@ export function AssistantView({
 
       const visualPrompt =
         language === "ur"
-          ? `PDF Page ${citation.pageNumber} (${citation.documentTitle}) ki visual drawing/image ko dhyan se dekh kar is sawal ka mukammal jawab dein: ${relatedQuestion}`
-          : `Inspecting the official PDF Page ${citation.pageNumber} (${citation.documentTitle}) visually, provide complete accurate details for: ${relatedQuestion}`;
+          ? `PDF Page ${citation.pageNumber} (${citation.documentTitle}, ${citation.edition}) ki visual drawing/image ko dhyan se dekh kar is sawal ka mukammal jawab dein: ${relatedQuestion}`
+          : `Inspecting the official PDF Page ${citation.pageNumber} (${citation.documentTitle}, ${citation.edition}) visually, provide complete accurate details for: ${relatedQuestion}`;
 
       await sendQuestion(visualPrompt, {
         liveVisionImages: [
@@ -485,14 +792,16 @@ export function AssistantView({
     }
   }
 
+  const speechAvailable = typeof window !== "undefined" && isSpeechSynthesisSupported();
+
   return (
     <div className="flex flex-col h-[calc(100vh-8.5rem)] lg:h-[calc(100vh-3.5rem)] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden shadow-sm">
-      {/* Top Control Bar */}
-      <div className="p-3 sm:p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 space-y-2.5 shrink-0">
+      {/* Top Control Bar (Mobile-First, Zero Overflow) */}
+      <div className="p-2.5 sm:p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 space-y-2 shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
             <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
                 mode === "compare_banks"
                   ? "bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30"
                   : "bg-teal-500/15 text-teal-600 dark:text-teal-300 border-teal-500/30"
@@ -506,15 +815,17 @@ export function AssistantView({
               {mode === "compare_banks" ? t.crossBankBadge : t.isolatedBadge}
             </span>
 
-            {/* Mode Pills */}
+            {/* Horizontal scrollable mode pills for mobile + desktop */}
             <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px] overflow-x-auto max-w-full">
               {(
                 [
+                  ["latest_version", t.modeLatestVersion],
                   ["single_bank", t.modeSingleBank],
                   ["single_document", t.modeSingleDoc],
                   ["compare_documents", t.modeCompareDocs],
+                  ["compare_boq_manual", t.modeCompareBoqManual],
                   ["compare_banks", t.modeCompareBanks],
-                ] as Array<[ChatMode, string]>
+                ] as Array<[ConversationMode, string]>
               ).map(([m, label]) => (
                 <button
                   key={m}
@@ -523,7 +834,7 @@ export function AssistantView({
                     setMode(m);
                     setError(null);
                   }}
-                  className={`px-2.5 py-1 rounded-lg font-medium whitespace-nowrap transition cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-lg font-medium whitespace-nowrap transition cursor-pointer ${
                     mode === m
                       ? "bg-teal-600 text-white shadow-sm"
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -558,7 +869,8 @@ export function AssistantView({
               </button>
             </div>
 
-            {currentBankId && (
+            {/* Owner-only inline quick PDF upload */}
+            {isOwner && currentBankId && (
               <>
                 <input
                   ref={directFileInputRef}
@@ -572,14 +884,14 @@ export function AssistantView({
                   type="button"
                   disabled={uploadingPdf}
                   onClick={() => directFileInputRef.current?.click()}
-                  className="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                  className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer shadow-sm"
                 >
                   {uploadingPdf ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <FileUp className="h-3.5 w-3.5" />
                   )}
-                  <span>{t.uploadQuickBtn}</span>
+                  <span className="hidden sm:inline">{t.uploadQuickBtn}</span>
                 </button>
               </>
             )}
@@ -597,7 +909,7 @@ export function AssistantView({
               <button
                 type="button"
                 onClick={handleClearChat}
-                className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:text-red-500 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                className="px-2 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:text-red-500 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
                 title={t.clearChat}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -606,7 +918,7 @@ export function AssistantView({
           </div>
         </div>
 
-        {/* Selectors Row */}
+        {/* Selectors Row: Bank + Version/Edition/BOQ + Category Filter */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
           <div>
             <label className="sr-only">{t.selectBank}</label>
@@ -628,6 +940,38 @@ export function AssistantView({
             </select>
           </div>
 
+          {(mode === "latest_version" || mode === "single_bank") && (
+            <div className="flex items-center gap-1 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-[11px] sm:col-span-1 lg:col-span-2">
+              {(
+                [
+                  ["all", t.categoryAll],
+                  ["manuals", t.categoryManuals],
+                  ["boq", t.categoryBoqs],
+                  ["specs_drawings", t.categorySpecs],
+                ] as const
+              ).map(([catVal, label]) => (
+                <button
+                  key={catVal}
+                  type="button"
+                  onClick={() => setCategoryFilter(catVal)}
+                  className={`px-2.5 py-1 rounded-lg font-medium whitespace-nowrap transition cursor-pointer ${
+                    categoryFilter === catVal
+                      ? "bg-teal-500/20 text-teal-700 dark:text-teal-300 font-semibold"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+              <span className="ml-auto hidden md:inline-flex items-center gap-1 pr-2 text-[10px] text-[var(--text-secondary)] shrink-0">
+                <FileText className="h-3 w-3 text-teal-500" />
+                {mode === "latest_version"
+                  ? `${latestBankDocs.length} latest`
+                  : `${bankDocs.length} approved`}
+              </span>
+            </div>
+          )}
+
           {(mode === "single_document" || mode === "compare_documents") && (
             <div>
               <select
@@ -638,7 +982,8 @@ export function AssistantView({
                 {bankDocs.length === 0 && <option value="">No documents in bank</option>}
                 {bankDocs.map((d) => (
                   <option key={d.id} value={d.id}>
-                    Doc A: {d.title} ({d.edition})
+                    {mode === "compare_documents" ? "Version A: " : ""}
+                    {formatDocOptionLabel(d)}
                   </option>
                 ))}
               </select>
@@ -653,17 +998,58 @@ export function AssistantView({
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-teal-500"
               >
                 {bankDocs.length < 2 && (
-                  <option value="">Need 2+ documents to compare</option>
+                  <option value="">Need 2+ editions/documents to compare</option>
                 )}
                 {bankDocs
                   .filter((d) => d.id !== effectiveDocId)
                   .map((d) => (
                     <option key={d.id} value={d.id}>
-                      Doc B: {d.title} ({d.edition})
+                      Version B: {formatDocOptionLabel(d)}
                     </option>
                   ))}
               </select>
             </div>
+          )}
+
+          {mode === "compare_boq_manual" && (
+            <>
+              <div>
+                <select
+                  value={effectiveDocId}
+                  onChange={(e) => setSelectedDocId(e.target.value)}
+                  className="w-full rounded-xl border border-amber-500/40 bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-amber-500"
+                >
+                  {(bankBoqDocs.length > 0 ? bankBoqDocs : bankDocs).length === 0 && (
+                    <option value="">No BOQ uploaded in bank</option>
+                  )}
+                  {(bankBoqDocs.length > 0 ? bankBoqDocs : bankDocs).map((d) => (
+                    <option key={d.id} value={d.id}>
+                      BOQ: {formatDocOptionLabel(d)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <select
+                  value={effectiveCompareDocId}
+                  onChange={(e) => setCompareDocId(e.target.value)}
+                  className="w-full rounded-xl border border-teal-500/40 bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-teal-500"
+                >
+                  {(bankManualDocs.length > 0 ? bankManualDocs : bankDocs).filter(
+                    (d) => d.id !== effectiveDocId
+                  ).length === 0 && (
+                    <option value="">Need a Bank Manual / Spec to compare</option>
+                  )}
+                  {(bankManualDocs.length > 0 ? bankManualDocs : bankDocs)
+                    .filter((d) => d.id !== effectiveDocId)
+                    .map((d) => (
+                      <option key={d.id} value={d.id}>
+                        Manual: {formatDocOptionLabel(d)}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </>
           )}
 
           {mode === "compare_banks" && (
@@ -674,7 +1060,7 @@ export function AssistantView({
                 className="w-full rounded-xl border border-amber-500/40 bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold outline-none focus:border-amber-500"
               >
                 {otherBanks.length === 0 && (
-                  <option value="">Add a 2nd bank to compare</option>
+                  <option value="">No second bank available</option>
                 )}
                 {otherBanks.map((b) => (
                   <option key={b.id} value={b.id}>
@@ -682,15 +1068,6 @@ export function AssistantView({
                   </option>
                 ))}
               </select>
-            </div>
-          )}
-
-          {mode === "single_bank" && (
-            <div className="hidden sm:flex items-center px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] truncate">
-              <FileText className="h-3.5 w-3.5 mr-1.5 text-teal-500 shrink-0" />
-              <span className="truncate">
-                {t.allBankDocuments} ({bankDocs.length})
-              </span>
             </div>
           )}
         </div>
@@ -701,15 +1078,15 @@ export function AssistantView({
         {!currentBank && (
           <div className="max-w-lg mx-auto my-12 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-center space-y-2">
             <AlertTriangle className="h-7 w-7 text-amber-500 mx-auto" />
-            <p className="text-sm font-semibold">Add a bank workspace first</p>
+            <p className="text-sm font-semibold">No bank workspace available</p>
             <p className="text-xs text-[var(--text-secondary)]">
-              Create a bank under My Banks and upload its PDF manual to begin asking questions.
+              Select a bank workspace with approved manuals to begin asking questions.
             </p>
           </div>
         )}
 
         {currentBank && messages.length === 0 && (
-          <div className="max-w-2xl mx-auto my-6 sm:my-12 text-center space-y-6">
+          <div className="max-w-2xl mx-auto my-6 sm:my-10 text-center space-y-6">
             <div className="inline-flex h-14 w-14 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-700 items-center justify-center shadow-xl shadow-teal-900/30">
               <Bot className="h-7 w-7 text-white" />
             </div>
@@ -723,33 +1100,36 @@ export function AssistantView({
             </div>
 
             {bankDocs.length === 0 ? (
-              <div className="rounded-2xl border-2 border-dashed border-teal-500/40 bg-teal-500/5 p-6 text-xs text-[var(--text-secondary)] space-y-3">
-                <FileUp className="h-8 w-8 mx-auto text-teal-500" />
+              <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-6 text-xs text-[var(--text-secondary)] space-y-3">
+                <FileText className="h-8 w-8 mx-auto text-teal-500/70" />
                 <p className="text-sm font-semibold text-[var(--text-primary)]">
                   {language === "ur"
-                    ? `${currentBank.name} ka PDF direct yahan upload karein aur sawal poochein`
-                    : `Upload a ${currentBank.name} PDF directly here to start asking questions`}
+                    ? `${currentBank.name} ke liye abhi koi approved manual ya BOQ upload nahi hua.`
+                    : `No approved manuals or BOQs are published under ${currentBank.name} yet.`}
                 </p>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  {language === "ur"
-                    ? "Bina kisi login ke — seedha PDF select karein, BotBuddy usay read karke exact page references ke saath jawab dega."
-                    : "Supports multi-hundred-page bank manuals, architectural drawings, tables, and scanned sheets with Vision OCR."}
-                </p>
-                <button
-                  type="button"
-                  disabled={uploadingPdf}
-                  onClick={() => directFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white text-sm font-semibold shadow-md cursor-pointer"
-                >
-                  {uploadingPdf ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <FileUp className="h-4 w-4" />
-                  )}
-                  {language === "ur"
-                    ? `${currentBank.name} PDF Upload Karein`
-                    : `Upload ${currentBank.name} PDF`}
-                </button>
+                {isOwner ? (
+                  <button
+                    type="button"
+                    disabled={uploadingPdf}
+                    onClick={() => directFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white text-sm font-semibold shadow-md cursor-pointer"
+                  >
+                    {uploadingPdf ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <FileUp className="h-4 w-4" />
+                    )}
+                    {language === "ur"
+                      ? `${currentBank.name} PDF Upload Karein`
+                      : `Upload ${currentBank.name} PDF`}
+                  </button>
+                ) : (
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    {language === "ur"
+                      ? "Switch bank karke UBL ya kisi aur bank ke approved manuals par sawal poochein."
+                      : "Switch to another bank (e.g., UBL) to query its approved manuals, or ask the workspace owner to ingest documents for this bank."}
+                  </p>
+                )}
               </div>
             ) : (
               <div className="space-y-2.5 text-left">
@@ -780,11 +1160,12 @@ export function AssistantView({
             !isUser && idx > 0 && messages[idx - 1]?.role === "user"
               ? messages[idx - 1].content
               : "";
+          const isThisSpeaking = speakingMsgId === msg.id;
 
           return (
             <div
               key={msg.id}
-              className={`flex gap-3 ${isUser ? "justify-end" : "justify-start"}`}
+              className={`flex gap-2.5 sm:gap-3 ${isUser ? "justify-end" : "justify-start"}`}
             >
               {!isUser && (
                 <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-700 flex items-center justify-center text-white shrink-0 mt-1 shadow">
@@ -793,12 +1174,12 @@ export function AssistantView({
               )}
 
               <div
-                className={`max-w-[92%] sm:max-w-[82%] space-y-2.5 ${
+                className={`max-w-[92%] sm:max-w-[82%] space-y-2.5 min-w-0 ${
                   isUser ? "items-end" : "items-start"
                 }`}
               >
                 <div
-                  className={`rounded-2xl px-4 py-3 text-sm shadow-sm ${
+                  className={`rounded-2xl px-4 py-3 text-sm shadow-sm overflow-x-auto ${
                     isUser
                       ? "bg-gradient-to-br from-teal-600 to-emerald-700 text-white rounded-tr-sm"
                       : "bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] rounded-tl-sm"
@@ -822,9 +1203,9 @@ export function AssistantView({
                   )}
                 </div>
 
-                {/* Assistant Action Bar + Timestamp */}
+                {/* Assistant Action Bar + Timestamp + Voice Listen Button */}
                 <div
-                  className={`flex items-center gap-3 px-1 text-[11px] text-[var(--text-secondary)] ${
+                  className={`flex flex-wrap items-center gap-2 sm:gap-3 px-1 text-[11px] text-[var(--text-secondary)] ${
                     isUser ? "justify-end" : "justify-between"
                   }`}
                 >
@@ -842,8 +1223,32 @@ export function AssistantView({
                     )}
                   </span>
 
-                  {!isUser && (
-                    <div className="flex items-center gap-2">
+                  {!isUser && msg.content && (
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      {speechAvailable && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSpeak(msg)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                            isThisSpeaking
+                              ? "bg-teal-600 text-white"
+                              : "hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {isThisSpeaking ? (
+                            <>
+                              <VolumeX className="h-3.5 w-3.5" />
+                              {t.stopListening}
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="h-3.5 w-3.5 text-teal-500" />
+                              {t.listenAnswer}
+                            </>
+                          )}
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => handleCopy(msg)}
@@ -904,9 +1309,27 @@ export function AssistantView({
                               >
                                 <div>
                                   <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                                    <span className="font-bold text-teal-600 dark:text-teal-300 truncate">
-                                      {c.bankName}
-                                    </span>
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="font-bold text-teal-600 dark:text-teal-300 truncate">
+                                        {c.bankName}
+                                      </span>
+                                      {c.lifecycleStatus && (
+                                        <span
+                                          className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase shrink-0 ${
+                                            c.lifecycleStatus === "latest"
+                                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                                              : "bg-slate-500/15 text-slate-500 dark:text-slate-300"
+                                          }`}
+                                        >
+                                          {c.lifecycleStatus}
+                                        </span>
+                                      )}
+                                      {c.category === "boq" && (
+                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-amber-500/15 text-amber-600 dark:text-amber-300 shrink-0">
+                                          BOQ
+                                        </span>
+                                      )}
+                                    </div>
                                     <span className="font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
                                       PDF p.{c.pageNumber}
                                       {c.pageLabel ? ` (${c.pageLabel})` : ""}
@@ -917,6 +1340,7 @@ export function AssistantView({
                                   </div>
                                   <div className="text-[11px] text-[var(--text-secondary)] truncate">
                                     {c.edition}
+                                    {c.versionNumber ? ` · v${c.versionNumber}` : ""}
                                     {c.sectionTitle ? ` · ${c.sectionTitle}` : ""}
                                   </div>
                                 </div>
@@ -1047,11 +1471,11 @@ export function AssistantView({
                                     <div className="text-[11px] font-semibold truncate">
                                       {c.bankName} · {c.documentTitle}
                                     </div>
-                                    {c.sectionTitle && (
-                                      <div className="text-[10px] text-[var(--text-secondary)] truncate">
-                                        {c.sectionTitle}
-                                      </div>
-                                    )}
+                                    <div className="text-[10px] text-[var(--text-secondary)] truncate">
+                                      {c.edition}
+                                      {c.versionNumber ? ` (v${c.versionNumber})` : ""}
+                                      {c.sectionTitle ? ` · ${c.sectionTitle}` : ""}
+                                    </div>
                                     <div className="flex items-center gap-1.5 flex-wrap pt-1">
                                       <button
                                         type="button"
@@ -1123,10 +1547,10 @@ export function AssistantView({
         <div ref={endRef} />
       </div>
 
-      {/* Composer + Live Inline PDF Upload Progress */}
-      <div className="p-3 sm:p-4 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0">
-        {uploadingPdf && uploadProgress && (
-          <div className="mb-3 rounded-xl border border-teal-500/30 bg-teal-500/10 p-3 space-y-2">
+      {/* Composer + Voice Input (Mic & Audio Upload) + Owner-Only PDF Attach */}
+      <div className="p-2.5 sm:p-4 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0">
+        {isOwner && uploadingPdf && uploadProgress && (
+          <div className="mb-2.5 rounded-xl border border-teal-500/30 bg-teal-500/10 p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs font-semibold">
               <span className="flex items-center gap-2 text-teal-700 dark:text-teal-300 truncate">
                 <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
@@ -1144,39 +1568,147 @@ export function AssistantView({
         )}
 
         {uploadSuccessMsg && !uploadingPdf && (
-          <div className="mb-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+          <div className="mb-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>{uploadSuccessMsg}</span>
           </div>
         )}
 
+        {/* Active Recording Banner */}
+        {isRecording && (
+          <div className="mb-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-red-600 dark:text-red-300 font-semibold">
+              <span className="h-2.5 w-2.5 rounded-full bg-red-500 animate-pulse" />
+              <AudioLines className="h-4 w-4" />
+              <span>
+                {language === "ur" ? "Urdu / English Awaz Record Ho Rahi Hai" : "Recording Urdu / English Voice"} ·{" "}
+                <span className="font-mono">{formatSeconds(recordingSeconds)}</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleStopRecording(true)}
+                className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px] font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStopRecording(false)}
+                className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                {t.stopRecording}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Transcribing Banner */}
+        {transcribingAudio && (
+          <div className="mb-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-3 py-2 text-xs text-teal-700 dark:text-teal-300 flex items-center gap-2">
+            <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+            <span>{t.transcribingVoice}</span>
+          </div>
+        )}
+
+        {/* Review/Edit Transcription Prompt Banner */}
+        {transcriptReviewNote && !transcribingAudio && !isRecording && (
+          <div className="mb-2 rounded-xl border border-teal-500/30 bg-teal-500/10 px-3 py-2 text-xs text-teal-700 dark:text-teal-300 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5">
+              <Mic className="h-3.5 w-3.5 shrink-0" />
+              {transcriptReviewNote}
+            </span>
+            <button
+              type="button"
+              onClick={() => setTranscriptReviewNote(null)}
+              className="p-0.5 hover:opacity-70 cursor-pointer shrink-0"
+              aria-label="Dismiss review note"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {error && (
-          <div className="mb-2.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500 dark:text-red-300">
+          <div className="mb-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500 dark:text-red-300">
             {error}
           </div>
         )}
+
+        {/* Hidden Audio File Upload Input */}
+        <input
+          ref={audioUploadInputRef}
+          type="file"
+          accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg,.aac,.flac"
+          disabled={transcribingAudio || isRecording || sending}
+          onChange={(e) => handleAudioFilePicked(e.target.files?.[0] || null)}
+          className="hidden"
+        />
 
         <form
           onSubmit={(e) => {
             e.preventDefault();
             sendQuestion(input);
           }}
-          className="flex items-end gap-2"
+          className="flex items-end gap-1.5 sm:gap-2"
         >
+          {/* Owner-only inline PDF attach button */}
+          {isOwner && (
+            <button
+              type="button"
+              disabled={!currentBankId || uploadingPdf}
+              onClick={() => directFileInputRef.current?.click()}
+              title={t.uploadQuickBtn}
+              className="h-10 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 hover:text-teal-500 disabled:opacity-40 flex items-center justify-center shrink-0 cursor-pointer transition"
+            >
+              {uploadingPdf ? (
+                <Loader2 className="h-4 w-4 animate-spin text-teal-500" />
+              ) : (
+                <Paperclip className="h-4 w-4" />
+              )}
+            </button>
+          )}
+
+          {/* Voice Microphone Recording Button (Mobile & Desktop) */}
           <button
             type="button"
-            disabled={!currentBankId || uploadingPdf}
-            onClick={() => directFileInputRef.current?.click()}
-            title={t.uploadQuickBtn}
-            className="h-10 sm:h-11 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 hover:text-teal-500 disabled:opacity-40 flex items-center justify-center shrink-0 cursor-pointer transition"
+            disabled={!currentBankId || sending || transcribingAudio}
+            onClick={() => (isRecording ? handleStopRecording(false) : handleStartRecording())}
+            title={isRecording ? t.stopRecording : t.recordVoice}
+            aria-label={isRecording ? t.stopRecording : t.recordVoice}
+            className={`h-10 sm:h-11 px-2.5 sm:px-3 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer transition disabled:opacity-40 ${
+              isRecording
+                ? "border-red-500 bg-red-600 text-white animate-pulse"
+                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 hover:text-teal-500"
+            }`}
           >
-            {uploadingPdf ? (
-              <Loader2 className="h-4 w-4 animate-spin text-teal-500" />
+            {isRecording ? (
+              <Square className="h-4 w-4 fill-current" />
             ) : (
-              <Paperclip className="h-4 w-4" />
+              <Mic className="h-4 w-4" />
             )}
           </button>
+
+          {/* Audio File Upload Button */}
+          <button
+            type="button"
+            disabled={!currentBankId || sending || isRecording || transcribingAudio}
+            onClick={() => audioUploadInputRef.current?.click()}
+            title={t.uploadAudio}
+            aria-label={t.uploadAudio}
+            className="h-10 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 hover:text-teal-500 disabled:opacity-40 flex items-center justify-center shrink-0 cursor-pointer transition"
+          >
+            {transcribingAudio ? (
+              <Loader2 className="h-4 w-4 animate-spin text-teal-500" />
+            ) : (
+              <FileAudio className="h-4 w-4" />
+            )}
+          </button>
+
           <textarea
+            ref={inputRef}
             rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -1188,12 +1720,13 @@ export function AssistantView({
             }}
             disabled={!currentBankId || sending}
             placeholder={t.inputPlaceholder}
-            className="flex-1 resize-none max-h-36 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
+            className="flex-1 min-w-0 resize-none max-h-36 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 sm:px-3.5 py-2.5 text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
           />
+
           <button
             type="submit"
             disabled={!input.trim() || !currentBankId || sending}
-            className="h-10 sm:h-11 px-4 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center gap-1.5 shadow-md cursor-pointer transition shrink-0"
+            className="h-10 sm:h-11 px-3.5 sm:px-4 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center gap-1.5 shadow-md cursor-pointer transition shrink-0"
           >
             {sending ? (
               <Loader2 className="h-4 w-4 animate-spin" />

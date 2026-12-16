@@ -54,6 +54,7 @@ interface BeforeInstallPromptEvent extends Event {
 export function BotBuddyApp() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [isOwner, setIsOwner] = useState(false);
   const [language, setLanguage] = useState<Language>("en");
   const [theme, setTheme] = useState<"light" | "dark" | "system">("dark");
 
@@ -87,6 +88,9 @@ export function BotBuddyApp() {
   const [settingsName, setSettingsName] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
+  const [ownerKeyDraft, setOwnerKeyDraft] = useState("");
+  const [ownerKeyBusy, setOwnerKeyBusy] = useState(false);
+  const [ownerKeyFeedback, setOwnerKeyFeedback] = useState<string | null>(null);
 
   // PWA install prompt
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(
@@ -125,6 +129,7 @@ export function BotBuddyApp() {
     const res = await fetch("/api/workspace");
     if (!res.ok) return;
     const data = await res.json();
+    setIsOwner(Boolean(data.isOwner));
     if (data.user) {
       const u = data.user as UserProfile;
       setUser(u);
@@ -147,6 +152,7 @@ export function BotBuddyApp() {
       .then((r) => r.json())
       .then((data) => {
         if (!active) return;
+        setIsOwner(Boolean(data.isOwner));
         if (data.user) {
           const u = data.user as UserProfile;
           setUser(u);
@@ -378,8 +384,10 @@ export function BotBuddyApp() {
           </div>
 
           <div className="flex items-center gap-2 rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-            <ShieldCheck className="h-4 w-4 text-teal-500 shrink-0" />
-            <span className="truncate font-medium">Direct Workspace Active</span>
+            <ShieldCheck className={`h-4 w-4 shrink-0 ${isOwner ? "text-emerald-500" : "text-teal-500"}`} />
+            <span className="truncate font-medium">
+              {isOwner ? "Owner Ingestion Mode" : "Public Read-Only Library"}
+            </span>
           </div>
         </div>
       </aside>
@@ -563,9 +571,13 @@ export function BotBuddyApp() {
                     onClick={() => setActiveNav("banks")}
                     className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 p-3.5 text-left transition cursor-pointer"
                   >
-                    <Plus className="h-5 w-5 text-teal-500 mb-2" />
+                    {isOwner ? (
+                      <Plus className="h-5 w-5 text-teal-500 mb-2" />
+                    ) : (
+                      <Building2 className="h-5 w-5 text-teal-500 mb-2" />
+                    )}
                     <div className="text-xs sm:text-sm font-semibold">
-                      {t.dashboard.addBank}
+                      {isOwner ? t.dashboard.addBank : t.nav.banks}
                     </div>
                   </button>
                   <button
@@ -573,9 +585,13 @@ export function BotBuddyApp() {
                     onClick={() => setActiveNav("documents")}
                     className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 p-3.5 text-left transition cursor-pointer"
                   >
-                    <FileUp className="h-5 w-5 text-teal-500 mb-2" />
+                    {isOwner ? (
+                      <FileUp className="h-5 w-5 text-teal-500 mb-2" />
+                    ) : (
+                      <FileText className="h-5 w-5 text-teal-500 mb-2" />
+                    )}
                     <div className="text-xs sm:text-sm font-semibold">
-                      {t.dashboard.uploadPdf}
+                      {isOwner ? t.dashboard.uploadPdf : t.documents.title}
                     </div>
                   </button>
                   <button
@@ -635,8 +651,17 @@ export function BotBuddyApp() {
                             <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300">
                               {doc.bankName}
                             </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                doc.lifecycleStatus === "latest"
+                                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                                  : "bg-slate-500/15 text-slate-500 dark:text-slate-300"
+                              }`}
+                            >
+                              {doc.lifecycleStatus}
+                            </span>
                             <span className="text-[11px] text-[var(--text-secondary)]">
-                              {doc.edition}
+                              v{doc.versionNumber} · {doc.edition}
                             </span>
                           </div>
                           <div className="text-xs text-[var(--text-secondary)] mt-0.5 font-mono">
@@ -685,6 +710,7 @@ export function BotBuddyApp() {
             <BanksView
               banks={banks}
               language={language}
+              isOwner={isOwner}
               onRefresh={refreshWorkspace}
               onOpenAssistantForBank={(bankId) => {
                 setActiveBankId(bankId);
@@ -705,8 +731,13 @@ export function BotBuddyApp() {
               banks={banks}
               documents={documents}
               language={language}
+              isOwner={isOwner}
               initialBankId={uploadTargetBankId}
               onRefresh={refreshWorkspace}
+              onOwnerChanged={async (unlocked) => {
+                setIsOwner(unlocked);
+                await refreshWorkspace();
+              }}
               onOpenViewer={(doc) => setViewerDoc(doc)}
             />
           )}
@@ -718,6 +749,7 @@ export function BotBuddyApp() {
               banks={banks}
               documents={documents}
               language={language}
+              isOwner={isOwner}
               onLanguageChange={handleLanguageChange}
               activeBankId={activeBankId}
               onActiveBankChange={setActiveBankId}
@@ -936,6 +968,99 @@ export function BotBuddyApp() {
                     <Download className="h-4 w-4" />
                     {t.settings.pwaInstallBtn}
                   </button>
+                )}
+              </div>
+
+              {/* Owner-Only Document Ingestion Access */}
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-sm">{t.documents.ownerAccessToggle}</div>
+                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                      {isOwner
+                        ? "Owner ingestion is unlocked in this browser (HttpOnly signed session). You can upload new manual editions, BOQs, and archive versions."
+                        : "Public visitors have read-only access to approved bank manuals and BOQs. Enter OWNER_INGEST_KEY to unlock document ingestion."}
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
+                      isOwner
+                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                        : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {isOwner ? t.documents.ownerActiveBadge : "Read-Only Mode"}
+                  </span>
+                </div>
+
+                {isOwner ? (
+                  <button
+                    type="button"
+                    disabled={ownerKeyBusy}
+                    onClick={async () => {
+                      setOwnerKeyBusy(true);
+                      setOwnerKeyFeedback(null);
+                      try {
+                        await fetch("/api/owner/session", { method: "DELETE" });
+                        setIsOwner(false);
+                        await refreshWorkspace();
+                        setOwnerKeyFeedback("Owner mode locked. Workspace returned to read-only.");
+                      } finally {
+                        setOwnerKeyBusy(false);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500/50 text-xs font-semibold cursor-pointer"
+                  >
+                    {t.documents.lockOwnerBtn}
+                  </button>
+                ) : (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!ownerKeyDraft.trim()) return;
+                      setOwnerKeyBusy(true);
+                      setOwnerKeyFeedback(null);
+                      try {
+                        const res = await fetch("/api/owner/session", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ ownerKey: ownerKeyDraft.trim() }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok) {
+                          setOwnerKeyFeedback(data.error || "Invalid owner key.");
+                        } else {
+                          setOwnerKeyDraft("");
+                          setIsOwner(true);
+                          await refreshWorkspace();
+                          setOwnerKeyFeedback("Owner ingestion unlocked!");
+                        }
+                      } finally {
+                        setOwnerKeyBusy(false);
+                      }
+                    }}
+                    className="flex flex-col sm:flex-row gap-2"
+                  >
+                    <input
+                      type="password"
+                      value={ownerKeyDraft}
+                      onChange={(e) => setOwnerKeyDraft(e.target.value)}
+                      placeholder={t.documents.ownerKeyPlaceholder}
+                      autoComplete="off"
+                      className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-mono outline-none focus:border-teal-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={ownerKeyBusy || !ownerKeyDraft.trim()}
+                      className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {ownerKeyBusy ? "Verifying..." : t.documents.unlockOwnerBtn}
+                    </button>
+                  </form>
+                )}
+
+                {ownerKeyFeedback && (
+                  <p className="text-xs text-[var(--text-secondary)]">{ownerKeyFeedback}</p>
                 )}
               </div>
             </div>

@@ -1,17 +1,26 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { isOwnerRequest } from "@/lib/owner-guard";
+import type { ConversationMode, DocumentCategory, DocumentLifecycleStatus } from "@/types/botbuddy";
+
+function formatDateOnly(val: Date | string | null): string | null {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  return String(val).slice(0, 10);
+}
 
 /**
  * Consolidated single-round-trip bootstrap endpoint for BotBuddy UI.
- * Replaces 5 separate initial API calls with 1 parallel Neon batch.
+ * Returns workspace profile, owner ingestion status, banks, versioned documents (incl. BOQ counts), and chats.
  */
-export async function GET() {
+export async function GET(req: NextRequest) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
 
   try {
-    const [banksRes, docsRes, convRes] = await Promise.all([
+    const [isOwner, banksRes, docsRes, convRes] = await Promise.all([
+      isOwnerRequest(req),
       query<{
         id: string;
         user_id: string;
@@ -46,8 +55,15 @@ export async function GET() {
         bank_name: string;
         title: string;
         original_filename: string;
+        document_family: string | null;
         edition: string;
+        version_number: number;
         edition_year: number | null;
+        publication_date: Date | string | null;
+        lifecycle_status: DocumentLifecycleStatus;
+        category: DocumentCategory;
+        document_type: string;
+        is_approved: boolean;
         file_hash: string;
         file_size_bytes: string;
         mime_type: string;
@@ -58,18 +74,21 @@ export async function GET() {
         ocr_pages_count: number;
         visual_pages_count: number;
         chunk_count: number;
+        boq_item_count: string;
         status: string;
         error_message: string | null;
         metadata: Record<string, unknown>;
         created_at: Date;
         updated_at: Date;
       }>(
-        `SELECT d.*, b.name AS bank_name
+        `SELECT
+          d.*, b.name AS bank_name,
+          (SELECT count(*)::text FROM botbuddy_boq_items bi WHERE bi.document_id = d.id) AS boq_item_count
          FROM botbuddy_documents d
          JOIN botbuddy_banks b ON b.id = d.bank_id
          WHERE d.user_id = $1
-         ORDER BY d.created_at DESC
-         LIMIT 50`,
+         ORDER BY d.lifecycle_status = 'latest' DESC, d.version_number DESC, d.created_at DESC
+         LIMIT 80`,
         [auth.user.id]
       ),
       query<{
@@ -83,7 +102,7 @@ export async function GET() {
         document_title: string | null;
         compare_document_id: string | null;
         compare_document_title: string | null;
-        mode: "single_bank" | "single_document" | "compare_documents" | "compare_banks";
+        mode: ConversationMode;
         title: string;
         language: "en" | "ur";
         message_count: string;
@@ -131,8 +150,15 @@ export async function GET() {
       bankName: r.bank_name,
       title: r.title,
       originalFilename: r.original_filename,
+      documentFamily: r.document_family || r.title,
       edition: r.edition,
+      versionNumber: r.version_number || 1,
       editionYear: r.edition_year,
+      publicationDate: formatDateOnly(r.publication_date),
+      lifecycleStatus: r.lifecycle_status || "latest",
+      category: r.category || "architectural_manual",
+      documentType: r.document_type || "manual",
+      isApproved: r.is_approved !== false,
       fileHash: r.file_hash,
       fileSizeBytes: Number(r.file_size_bytes),
       mimeType: r.mime_type,
@@ -143,6 +169,7 @@ export async function GET() {
       ocrPagesCount: r.ocr_pages_count,
       visualPagesCount: r.visual_pages_count,
       chunkCount: r.chunk_count,
+      boqItemCount: Number(r.boq_item_count || 0),
       status: r.status,
       errorMessage: r.error_message,
       metadata: r.metadata || {},
@@ -173,6 +200,7 @@ export async function GET() {
 
     return NextResponse.json({
       user: auth.user,
+      isOwner,
       stats: {
         totalBanks: banks.length,
         totalDocuments: documents.length,

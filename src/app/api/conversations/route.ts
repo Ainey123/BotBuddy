@@ -9,8 +9,15 @@ const createConvSchema = z.object({
   documentId: z.string().uuid().optional().nullable(),
   compareDocumentId: z.string().uuid().optional().nullable(),
   mode: z
-    .enum(["single_bank", "single_document", "compare_documents", "compare_banks"])
-    .default("single_bank"),
+    .enum([
+      "single_bank",
+      "latest_version",
+      "single_document",
+      "compare_documents",
+      "compare_boq_manual",
+      "compare_banks",
+    ])
+    .default("latest_version"),
   title: z.string().trim().min(1).max(200).optional(),
   language: z.enum(["en", "ur"]).default("en"),
 });

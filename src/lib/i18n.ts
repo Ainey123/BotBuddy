@@ -59,6 +59,8 @@ export interface UiCopy {
     isolatedNote: string;
     openAssistant: string;
     uploadForBank: string;
+    viewDocuments: string;
+    readOnlyNote: string;
   };
   documents: {
     title: string;
@@ -66,9 +68,21 @@ export interface UiCopy {
     uploadTitle: string;
     selectBank: string;
     documentTitle: string;
+    documentFamily: string;
+    documentFamilyPlaceholder: string;
+    categoryLabel: string;
     editionLabel: string;
     editionPlaceholder: string;
+    versionNumber: string;
+    publicationDate: string;
     editionYear: string;
+    lifecycleLabel: string;
+    statusLatest: string;
+    statusArchived: string;
+    statusDraft: string;
+    markAsLatest: string;
+    archiveEdition: string;
+    newVersionHint: string;
     choosePdf: string;
     dragDropHint: string;
     uploadAndIndex: string;
@@ -77,6 +91,8 @@ export interface UiCopy {
     deleteConfirm: string;
     searchPlaceholder: string;
     allBanks: string;
+    allCategories: string;
+    allVersions: string;
     statusReady: string;
     statusProcessing: string;
     statusFailed: string;
@@ -84,23 +100,39 @@ export interface UiCopy {
     pagesCount: string;
     chunksCount: string;
     visionOcrCount: string;
+    boqItemsCount: string;
     openViewer: string;
     searchInside: string;
     reprocessDoc: string;
     visionBoost: string;
     duplicateDetected: string;
+    readOnlyLibraryTitle: string;
+    readOnlyLibraryDesc: string;
+    ownerAccessToggle: string;
+    ownerKeyPlaceholder: string;
+    unlockOwnerBtn: string;
+    lockOwnerBtn: string;
+    ownerActiveBadge: string;
   };
   assistant: {
     title: string;
     selectBank: string;
     selectDocument: string;
     allBankDocuments: string;
+    modeLatestVersion: string;
     modeSingleBank: string;
     modeSingleDoc: string;
     modeCompareDocs: string;
+    modeCompareBoqManual: string;
     modeCompareBanks: string;
     compareBankLabel: string;
     compareDocLabel: string;
+    boqDocLabel: string;
+    manualDocLabel: string;
+    categoryAll: string;
+    categoryManuals: string;
+    categoryBoqs: string;
+    categorySpecs: string;
     newChat: string;
     clearChat: string;
     inputPlaceholder: string;
@@ -112,6 +144,13 @@ export interface UiCopy {
     copyAnswer: string;
     copied: string;
     regenerate: string;
+    listenAnswer: string;
+    stopListening: string;
+    recordVoice: string;
+    stopRecording: string;
+    uploadAudio: string;
+    transcribingVoice: string;
+    reviewTranscriptBanner: string;
     suggestedTitle: string;
     emptyStateTitle: string;
     emptyStateSubtitle: string;
@@ -221,24 +260,40 @@ export const UI_COPY: Record<Language, UiCopy> = {
       isolatedNote: "Strictly isolated knowledge base",
       openAssistant: "Ask AI",
       uploadForBank: "Upload PDF",
+      viewDocuments: "View Library",
+      readOnlyNote: "Official bank workspaces are read-only for public visitors. New banks are added by the workspace owner.",
     },
     documents: {
-      title: "My Documents",
-      subtitle: "Upload large PDF manuals, design guidelines, fee schedules, and technical drawings with Vision OCR.",
-      uploadTitle: "Upload Bank PDF Document",
+      title: "Bank Document Library",
+      subtitle: "Multi-version bank manuals, BOQs, technical specifications, and architectural drawings with exact page references.",
+      uploadTitle: "Owner Ingestion — Add Manual Edition or BOQ",
       selectBank: "Assign to Bank",
       documentTitle: "Document Title",
-      editionLabel: "Edition / Revision",
-      editionPlaceholder: "e.g., Second Edition 2025",
+      documentFamily: "Document Family (Version Group)",
+      documentFamilyPlaceholder: "e.g., UBL Branch Design Manual",
+      categoryLabel: "Document Category",
+      editionLabel: "Edition / Revision Label",
+      editionPlaceholder: "e.g., 3rd Edition 2026 or BOQ Rev 1",
+      versionNumber: "Version #",
+      publicationDate: "Publication Date",
       editionYear: "Edition Year",
+      lifecycleLabel: "Version Status",
+      statusLatest: "Latest",
+      statusArchived: "Archived",
+      statusDraft: "Draft",
+      markAsLatest: "Set Latest",
+      archiveEdition: "Archive",
+      newVersionHint: "Uploading a new Latest version automatically archives previous editions in the same document family — older editions are never overwritten or deleted.",
       choosePdf: "Select PDF File",
-      dragDropHint: "Supports multi-hundred-page PDFs (up to 250 MB) with drawings, tables & scanned pages",
+      dragDropHint: "Supports multi-hundred-page manuals, BOQ tables, drawings & scanned pages (up to 250 MB)",
       uploadAndIndex: "Upload & Process PDF",
-      replaceFile: "Upload Revised Edition",
+      replaceFile: "Add Newer Edition",
       deleteDoc: "Delete",
-      deleteConfirm: "Permanently delete this document, its stored PDF, and all indexed chunks?",
-      searchPlaceholder: "Search document text, sections, materials, dimensions, or page numbers...",
+      deleteConfirm: "Permanently delete this document, its stored PDF, BOQ items, and all indexed chunks?",
+      searchPlaceholder: "Search document text, BOQ items, materials, sections, dimensions, or page numbers...",
       allBanks: "All Banks",
+      allCategories: "All Categories",
+      allVersions: "All Versions",
       statusReady: "Indexed & Ready",
       statusProcessing: "Processing",
       statusFailed: "Failed",
@@ -246,37 +301,60 @@ export const UI_COPY: Record<Language, UiCopy> = {
       pagesCount: "Pages",
       chunksCount: "Chunks",
       visionOcrCount: "Vision/OCR Pages",
+      boqItemsCount: "BOQ Items",
       openViewer: "View PDF",
-      searchInside: "Search Inside",
+      searchInside: "Search Inside Documents",
       reprocessDoc: "Re-index",
       visionBoost: "Deep Vision OCR",
       duplicateDetected: "Duplicate PDF detected for this bank (matching SHA-256 hash).",
+      readOnlyLibraryTitle: "Approved Bank Documents (Read-Only)",
+      readOnlyLibraryDesc: "Browse manuals, BOQs, specifications, and archived editions. Permanent document uploads are restricted to the workspace owner.",
+      ownerAccessToggle: "Owner Ingestion Key",
+      ownerKeyPlaceholder: "Enter OWNER_INGEST_KEY to upload or archive documents",
+      unlockOwnerBtn: "Unlock Owner Ingestion",
+      lockOwnerBtn: "Lock Owner Mode",
+      ownerActiveBadge: "Owner Ingestion Unlocked",
     },
     assistant: {
       title: "AI Document Assistant",
       selectBank: "Selected Bank",
-      selectDocument: "Document Scope",
-      allBankDocuments: "All Documents in Selected Bank",
-      modeSingleBank: "Bank Q&A",
-      modeSingleDoc: "Single Document",
-      modeCompareDocs: "Compare Editions / Docs",
-      modeCompareBanks: "Cross-Bank Compare",
+      selectDocument: "Document / Edition",
+      allBankDocuments: "All Approved Bank Docs",
+      modeLatestVersion: "Latest Version",
+      modeSingleBank: "All Bank Docs",
+      modeSingleDoc: "Specific Edition",
+      modeCompareDocs: "Compare Versions",
+      modeCompareBoqManual: "BOQ vs Manual",
+      modeCompareBanks: "Cross-Bank",
       compareBankLabel: "Compare With Bank",
-      compareDocLabel: "Compare With Document",
+      compareDocLabel: "Compare With Edition",
+      boqDocLabel: "Select BOQ Document",
+      manualDocLabel: "Select Bank Manual / Spec",
+      categoryAll: "All Approved",
+      categoryManuals: "Manuals",
+      categoryBoqs: "BOQs",
+      categorySpecs: "Specs & Drawings",
       newChat: "New Chat",
       clearChat: "Clear",
-      inputPlaceholder: "Ask anything about the selected bank's uploaded manuals, materials, dimensions, or pages...",
+      inputPlaceholder: "Type or speak in English or Roman Urdu about manuals, BOQ quantities, materials, or drawings...",
       send: "Send",
-      thinking: "Searching bank documents & verifying page citations...",
+      thinking: "Searching approved bank documents & verifying page citations...",
       sources: "Verified Sources & PDF Pages",
       openPage: "Open Page",
       inspectVisual: "Inspect Page Visually",
       copyAnswer: "Copy",
       copied: "Copied",
       regenerate: "Regenerate",
+      listenAnswer: "Listen",
+      stopListening: "Stop Audio",
+      recordVoice: "Record Urdu / English Voice",
+      stopRecording: "Stop Recording",
+      uploadAudio: "Upload Audio File",
+      transcribingVoice: "Transcribing audio with Gemini Free Tier...",
+      reviewTranscriptBanner: "Voice transcribed — review or edit your question before sending:",
       suggestedTitle: "Suggested Questions",
-      emptyStateTitle: "Ask strictly from your bank's uploaded documents",
-      emptyStateSubtitle: "Every answer cites exact PDF page numbers, section headings, and edition details. Zero guesswork.",
+      emptyStateTitle: "Ask strictly from approved bank manuals & BOQs",
+      emptyStateSubtitle: "Every answer cites the exact source document, edition, and PDF page number — with real page images.",
       isolatedBadge: "Isolated Bank Mode",
       crossBankBadge: "Explicit Cross-Bank Comparison",
       uploadQuickBtn: "Upload PDF",
@@ -386,24 +464,40 @@ export const UI_COPY: Record<Language, UiCopy> = {
       isolatedNote: "Alag aur mahfooz knowledge base",
       openAssistant: "AI se Poochein",
       uploadForBank: "PDF Upload",
+      viewDocuments: "Library Dekhein",
+      readOnlyNote: "Official bank workspaces public visitors ke liye read-only hain. Naye banks sirf owner add kar sakta hai.",
     },
     documents: {
-      title: "Mere Documents",
-      subtitle: "Bare PDF manuals, design guidelines, fee schedules aur technical drawings Vision OCR ke saath upload karein.",
-      uploadTitle: "Bank PDF Document Upload Karein",
+      title: "Bank Document Library",
+      subtitle: "Bank manuals ke tamam editions, BOQs, technical specifications aur architectural drawings exact page references ke saath.",
+      uploadTitle: "Owner Ingestion — Naya Manual Edition ya BOQ Add Karein",
       selectBank: "Bank Select Karein",
       documentTitle: "Document ka Naam",
-      editionLabel: "Edition / Revision",
-      editionPlaceholder: "maslan Second Edition 2025",
+      documentFamily: "Document Family (Version Group)",
+      documentFamilyPlaceholder: "maslan UBL Branch Design Manual",
+      categoryLabel: "Document Category",
+      editionLabel: "Edition / Revision Label",
+      editionPlaceholder: "maslan 3rd Edition 2026 ya BOQ Rev 1",
+      versionNumber: "Version #",
+      publicationDate: "Publication Date",
       editionYear: "Edition ka Saal",
+      lifecycleLabel: "Version Status",
+      statusLatest: "Latest",
+      statusArchived: "Archived",
+      statusDraft: "Draft",
+      markAsLatest: "Latest Banayein",
+      archiveEdition: "Archive Karein",
+      newVersionHint: "Naya Latest version upload karne par purane editions automatically Archive ho jate hain — koi purana edition overwrite ya delete nahi hota.",
       choosePdf: "PDF File Select Karein",
-      dragDropHint: "Bare PDFs (250 MB tak) drawings, tables aur scanned pages ke saath support karta hai",
+      dragDropHint: "Bare PDFs (250 MB tak), BOQ tables, drawings aur scanned pages support karta hai",
       uploadAndIndex: "Upload aur Process Karein",
-      replaceFile: "Naya Edition Upload Karein",
+      replaceFile: "Naya Edition Add Karein",
       deleteDoc: "Delete",
-      deleteConfirm: "Kya aap is document, iski PDF file aur tamam indexed chunks ko permanently delete karna chahte hain?",
-      searchPlaceholder: "Document text, section, material, dimension ya page number search karein...",
+      deleteConfirm: "Kya aap is document, iski PDF file, BOQ items aur tamam indexed chunks ko permanently delete karna chahte hain?",
+      searchPlaceholder: "Document text, BOQ items, materials, sections, dimensions ya page number search karein...",
       allBanks: "Tamam Banks",
+      allCategories: "Tamam Categories",
+      allVersions: "Tamam Versions",
       statusReady: "Indexed & Tayyar",
       statusProcessing: "Process Ho Raha Hai",
       statusFailed: "Nakami Hui",
@@ -411,37 +505,60 @@ export const UI_COPY: Record<Language, UiCopy> = {
       pagesCount: "Pages",
       chunksCount: "Chunks",
       visionOcrCount: "Vision/OCR Pages",
+      boqItemsCount: "BOQ Items",
       openViewer: "PDF Dekhein",
-      searchInside: "Andar Search Karein",
+      searchInside: "Documents ke Andar Search Karein",
       reprocessDoc: "Dobara Index Karein",
       visionBoost: "Deep Vision OCR",
       duplicateDetected: "Yeh PDF is bank mein pehle se mojood hai (SHA-256 hash match).",
+      readOnlyLibraryTitle: "Approved Bank Documents (Read-Only)",
+      readOnlyLibraryDesc: "Tamam manuals, BOQs, specs aur archived editions dekhein aur search karein. Naye official documents sirf owner upload kar sakta hai.",
+      ownerAccessToggle: "Owner Ingestion Key",
+      ownerKeyPlaceholder: "Upload ya archive karne ke liye OWNER_INGEST_KEY darj karein",
+      unlockOwnerBtn: "Owner Ingestion Unlock Karein",
+      lockOwnerBtn: "Owner Mode Band Karein",
+      ownerActiveBadge: "Owner Ingestion Active Hai",
     },
     assistant: {
       title: "AI Document Assistant",
       selectBank: "Selected Bank",
-      selectDocument: "Document Scope",
-      allBankDocuments: "Selected Bank ke Tamam Documents",
-      modeSingleBank: "Bank Q&A",
-      modeSingleDoc: "Single Document",
-      modeCompareDocs: "Editions Compare Karein",
-      modeCompareBanks: "Cross-Bank Compare",
+      selectDocument: "Document / Edition",
+      allBankDocuments: "Bank ke Tamam Approved Docs",
+      modeLatestVersion: "Latest Version",
+      modeSingleBank: "Tamam Bank Docs",
+      modeSingleDoc: "Khas Edition",
+      modeCompareDocs: "Versions Compare",
+      modeCompareBoqManual: "BOQ vs Manual",
+      modeCompareBanks: "Cross-Bank",
       compareBankLabel: "Doosra Bank Select Karein",
-      compareDocLabel: "Doosra Document Select Karein",
+      compareDocLabel: "Doosra Edition Select Karein",
+      boqDocLabel: "BOQ Document Select Karein",
+      manualDocLabel: "Bank Manual / Spec Select Karein",
+      categoryAll: "Tamam Approved",
+      categoryManuals: "Manuals",
+      categoryBoqs: "BOQs",
+      categorySpecs: "Specs & Drawings",
       newChat: "Nayi Chat",
       clearChat: "Clear",
-      inputPlaceholder: "Selected bank ke uploaded manuals, materials, dimensions ya pages ke baray mein sawal likhein...",
+      inputPlaceholder: "Roman Urdu ya English mein sawal likhein ya mic se bolein (manuals, BOQ quantities, materials)...",
       send: "Bhejein",
-      thinking: "Bank documents search aur page citations verify ho rahi hain...",
+      thinking: "Approved bank documents search aur page citations verify ho rahi hain...",
       sources: "Verified Sources aur PDF Pages",
       openPage: "Page Kholein",
       inspectVisual: "Page Visually Check Karein",
       copyAnswer: "Copy",
       copied: "Copy Ho Gaya",
       regenerate: "Dobara Jawab Dein",
+      listenAnswer: "Sunein",
+      stopListening: "Awaz Band Karein",
+      recordVoice: "Urdu / English Awaz Record Karein",
+      stopRecording: "Recording Rokein",
+      uploadAudio: "Audio File Upload Karein",
+      transcribingVoice: "Gemini Free Tier audio ko text mein convert kar raha hai...",
+      reviewTranscriptBanner: "Awaz text mein convert ho gayi — bhejne se pehle check ya edit kar lein:",
       suggestedTitle: "Tajweez Karda Sawalaat",
-      emptyStateTitle: "Sirf uploaded bank documents ke mutabiq verified jawabaat",
-      emptyStateSubtitle: "Har jawab mein exact PDF page number, section aur edition ka reference shamil hota hai.",
+      emptyStateTitle: "Sirf approved bank manuals aur BOQs ke mutabiq verified jawabaat",
+      emptyStateSubtitle: "Har jawab mein exact source document, edition aur PDF page number ke saath real page images shamil hoti hain.",
       isolatedBadge: "Isolated Bank Mode",
       crossBankBadge: "Cross-Bank Comparison Mode",
       uploadQuickBtn: "PDF Upload",

@@ -3,6 +3,11 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
+import {
+  detectBoqContent,
+  extractBoqItemsFromText,
+  formatBoqItemsAsMarkdownTable,
+} from "@/lib/boq-parser";
 import { formatVectorLiteral, query } from "@/lib/db";
 import {
   analyzePageImageWithVision,
@@ -10,8 +15,10 @@ import {
   embedTexts,
   GeminiRateLimitError,
 } from "@/lib/gemini";
+import { requireOwnerForMutation } from "@/lib/owner-guard";
 import { analyzePageCharacteristics, chunkPageContent } from "@/lib/pdf-heuristics";
 import { checkRateLimit } from "@/lib/rate-limit";
+import type { BoqItemRecord } from "@/types/botbuddy";
 
 export const maxDuration = 60;
 
@@ -64,6 +71,8 @@ export async function POST(
 ) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
   const { id: documentId } = await context.params;
 
   const rl = checkRateLimit(`process-batch:${auth.user.id}`, 240, 10 * 60_000);
@@ -90,9 +99,11 @@ export async function POST(
       bank_name: string;
       title: string;
       edition: string;
+      version_number: number;
+      category: string;
       page_count: number;
     }>(
-      `SELECT d.id, d.bank_id, b.name AS bank_name, d.title, d.edition, d.page_count
+      `SELECT d.id, d.bank_id, b.name AS bank_name, d.title, d.edition, d.version_number, d.category, d.page_count
        FROM botbuddy_documents d
        JOIN botbuddy_banks b ON b.id = d.bank_id
        WHERE d.id = $1 AND d.user_id = $2`,
@@ -221,11 +232,21 @@ export async function POST(
         typeof visionImageSource === "string" &&
         visionImageSource.startsWith("data:image/");
 
+      const isBoqDocOrPage = doc.category === "boq" || detectBoqContent(analysis.cleanText);
+      const textBoqItems: BoqItemRecord[] = isBoqDocOrPage
+        ? extractBoqItemsFromText(analysis.cleanText, p.pageNumber, sectionTitle)
+        : [];
+      let pageBoqItems: BoqItemRecord[] = textBoqItems;
+
+      // Also trigger Vision OCR for scanned/sparse BOQ pages where text extraction found 0 rows
+      const needsBoqVision =
+        isBoqDocOrPage && textBoqItems.length === 0 && hasValidImage;
+
       // Never re-run OCR/Vision on pages that were already successfully OCR'd
       if (
         !alreadyHasVision &&
         hasValidImage &&
-        (p.forceVision || analysis.needsAutoVisionOcr)
+        (p.forceVision || analysis.needsAutoVisionOcr || needsBoqVision)
       ) {
         try {
           const vision = await analyzePageImageWithVision({
@@ -234,6 +255,7 @@ export async function POST(
             documentTitle: doc.title,
             pageNumber: p.pageNumber,
             rawTextHint: analysis.cleanText,
+            isBoq: isBoqDocOrPage,
           });
           ocrText = vision.extractedText;
           visionSummary = [
@@ -242,13 +264,31 @@ export async function POST(
               ? `Key Materials / Specifications: ${vision.materialsAndSpecs.join("; ")}`
               : "",
             vision.hasUnreadableDetails
-              ? "Note: Some fine labels or dimensions on this page were too small to read reliably."
+              ? "Note: Some fine labels, quantities, or dimensions on this page were too small to read reliably."
               : "",
           ]
             .filter(Boolean)
             .join("\n");
           if (vision.detectedSection && !sectionTitle) {
             sectionTitle = vision.detectedSection;
+          }
+          if (vision.boqItems && vision.boqItems.length > 0) {
+            pageBoqItems = vision.boqItems.map((it, idx) => ({
+              pageNumber: p.pageNumber,
+              rowIndex: idx,
+              sectionHeading: it.sectionHeading || sectionTitle,
+              itemNo: it.itemNo,
+              description: it.description,
+              unit: it.unit,
+              quantity: it.quantity,
+              rate: it.rate,
+              total: it.total,
+              rawRow: [it.itemNo, it.description, it.unit, it.quantity, it.rate, it.total]
+                .filter((x) => x !== null && x !== undefined)
+                .join(" | "),
+            }));
+          } else if (isBoqDocOrPage && ocrText) {
+            pageBoqItems = extractBoqItemsFromText(ocrText, p.pageNumber, sectionTitle);
           }
           extractionMethod =
             analysis.cleanText.length > 80 && !analysis.hasGarbledText
@@ -266,6 +306,38 @@ export async function POST(
         }
       }
 
+      // Persist structured BOQ items cleanly per page (preserving exact quantities/units/rates/totals)
+      if (isBoqDocOrPage) {
+        await query(
+          "DELETE FROM botbuddy_boq_items WHERE document_id = $1 AND page_number = $2 AND user_id = $3",
+          [doc.id, p.pageNumber, auth.user.id]
+        );
+        for (const item of pageBoqItems) {
+          await query(
+            `INSERT INTO botbuddy_boq_items (
+              user_id, bank_id, document_id, page_number, row_index,
+              section_heading, item_no, description, unit, quantity, rate, total, raw_row
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+            [
+              auth.user.id,
+              doc.bank_id,
+              doc.id,
+              p.pageNumber,
+              item.rowIndex,
+              item.sectionHeading,
+              item.itemNo,
+              item.description,
+              item.unit,
+              item.quantity,
+              item.rate,
+              item.total,
+              item.rawRow.slice(0, 1000),
+            ]
+          );
+        }
+      }
+
       if (
         analysis.hasVisualContent ||
         extractionMethod === "vision" ||
@@ -274,8 +346,12 @@ export async function POST(
         batchVisualPages += 1;
       }
 
+      const boqMarkdown =
+        pageBoqItems.length > 0 ? formatBoqItemsAsMarkdownTable(pageBoqItems) : "";
+
       const combinedParts: string[] = [];
       if (visionSummary) combinedParts.push(`Visual Overview:\n${visionSummary}`);
+      if (boqMarkdown) combinedParts.push(boqMarkdown);
       if (ocrText) combinedParts.push(`Vision/OCR Extracted Content:\n${ocrText}`);
       if (analysis.cleanText && (!analysis.hasGarbledText || !ocrText)) {
         combinedParts.push(analysis.cleanText);
@@ -452,12 +528,14 @@ export async function POST(
       ocr_done: string;
       visual_done: string;
       chunks_done: string;
+      boq_done: string;
     }>(
       `SELECT
         (SELECT count(*)::text FROM botbuddy_document_pages WHERE document_id = $1) AS pages_done,
         (SELECT count(*)::text FROM botbuddy_document_pages WHERE document_id = $1 AND extraction_method IN ('ocr', 'vision', 'hybrid')) AS ocr_done,
         (SELECT count(*)::text FROM botbuddy_document_pages WHERE document_id = $1 AND has_visual_content = TRUE) AS visual_done,
-        (SELECT count(*)::text FROM botbuddy_document_chunks WHERE document_id = $1) AS chunks_done`,
+        (SELECT count(*)::text FROM botbuddy_document_chunks WHERE document_id = $1) AS chunks_done,
+        (SELECT count(*)::text FROM botbuddy_boq_items WHERE document_id = $1) AS boq_done`,
       [doc.id]
     );
 
@@ -465,6 +543,7 @@ export async function POST(
     const ocrDone = Number(aggRes.rows[0]?.ocr_done || 0);
     const visualDone = Number(aggRes.rows[0]?.visual_done || 0);
     const chunksDone = Number(aggRes.rows[0]?.chunks_done || 0);
+    const boqDone = Number(aggRes.rows[0]?.boq_done || 0);
     const totalPages = parsed.data.totalPages || doc.page_count;
     const isComplete = parsed.data.isFinalBatch || pagesDone >= totalPages;
     const nextStatus = isComplete ? "ready" : "processing";
@@ -508,6 +587,7 @@ export async function POST(
       ocrPagesCount: ocrDone,
       visualPagesCount: visualDone,
       chunkCount: chunksDone,
+      boqItemCount: boqDone,
       batchChunksInserted: insertedChunkCount,
       batchOcrUsed,
       batchVisualPages,

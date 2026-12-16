@@ -12,6 +12,7 @@
     "db:migrate": "tsx scripts/migrate.ts",
     "db:reindex": "tsx scripts/reindex-embeddings.ts",
     "db:backfill-previews": "tsx scripts/backfill-page-previews.ts",
+    "ingest": "tsx scripts/ingest-document.ts",
     "bench": "tsx scripts/benchmark.ts",
     "test:rag": "tsx scripts/e2e-test.ts"
   },

@@ -2,6 +2,7 @@ import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { isOwnerRequest } from "@/lib/owner-guard";
 
 const MAX_PDF_BYTES = 260 * 1024 * 1024; // 260 MB
 
@@ -15,7 +16,15 @@ export async function POST(request: NextRequest) {
       onBeforeGenerateToken: async (pathname, clientPayload) => {
         const user = await getSessionUser();
         if (!user) {
-          throw new Error("Unauthorized: please sign in before uploading.");
+          throw new Error("Unauthorized: workspace unavailable.");
+        }
+        if (
+          user.email === "workspace@botbuddy.local" &&
+          !(await isOwnerRequest(request))
+        ) {
+          throw new Error(
+            "Unauthorized: owner ingestion authorization is required to upload shared bank documents."
+          );
         }
 
         let bankId = "";

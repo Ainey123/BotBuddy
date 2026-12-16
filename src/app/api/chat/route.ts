@@ -25,9 +25,17 @@ const chatSchema = z.object({
   compareBankId: z.string().uuid().optional().nullable(),
   documentId: z.string().uuid().optional().nullable(),
   compareDocumentId: z.string().uuid().optional().nullable(),
+  categoryFilter: z.string().max(40).optional().nullable(),
   mode: z
-    .enum(["single_bank", "single_document", "compare_documents", "compare_banks"])
-    .default("single_bank"),
+    .enum([
+      "single_bank",
+      "latest_version",
+      "single_document",
+      "compare_documents",
+      "compare_boq_manual",
+      "compare_banks",
+    ])
+    .default("latest_version"),
   language: z.enum(["en", "ur"]).default("en"),
   question: z.string().trim().min(1).max(4000),
   regenerate: z.boolean().optional().default(false),
@@ -166,7 +174,9 @@ export async function POST(req: NextRequest) {
           data.bankId,
           data.mode === "compare_banks" ? data.compareBankId : null,
           data.documentId || null,
-          data.mode === "compare_documents" ? data.compareDocumentId || null : null,
+          data.mode === "compare_documents" || data.mode === "compare_boq_manual"
+            ? data.compareDocumentId || null
+            : null,
           data.mode,
           autoTitle,
           data.language,
@@ -188,7 +198,9 @@ export async function POST(req: NextRequest) {
           data.bankId,
           data.mode === "compare_banks" ? data.compareBankId : null,
           data.documentId || null,
-          data.mode === "compare_documents" ? data.compareDocumentId || null : null,
+          data.mode === "compare_documents" || data.mode === "compare_boq_manual"
+            ? data.compareDocumentId || null
+            : null,
           data.mode,
           data.language,
           conversationId,
@@ -220,6 +232,7 @@ export async function POST(req: NextRequest) {
       compareBankId: data.compareBankId,
       documentId: data.documentId,
       compareDocumentId: data.compareDocumentId,
+      categoryFilter: data.categoryFilter,
       language: data.language,
       question: retrievalQuery,
       scopeVersion,
@@ -323,16 +336,41 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Retrieve evidence with parallel hybrid RAG (cached query embedding + parallel FTS + direct + vector)
-    const passages = await retrieveEvidenceForChat({
-      userId: auth.user.id,
-      mode: data.mode,
-      bankId: data.bankId,
-      compareBankId: data.compareBankId,
-      documentId: data.documentId,
-      compareDocumentId: data.compareDocumentId,
-      question: retrievalQuery,
-    });
+    // Retrieve evidence + structured BOQ items with parallel hybrid RAG
+    const docLabelIds = [data.documentId, data.compareDocumentId].filter(
+      (x): x is string => Boolean(x)
+    );
+    const [{ passages, boqItems }, docLabelsRes] = await Promise.all([
+      retrieveEvidenceForChat({
+        userId: auth.user.id,
+        mode: data.mode,
+        bankId: data.bankId,
+        compareBankId: data.compareBankId,
+        documentId: data.documentId,
+        compareDocumentId: data.compareDocumentId,
+        categoryFilter: data.categoryFilter,
+        question: retrievalQuery,
+      }),
+      docLabelIds.length > 0
+        ? query<{ id: string; title: string; edition: string; version_number: number }>(
+            "SELECT id, title, edition, version_number FROM botbuddy_documents WHERE id = ANY($1::uuid[]) AND user_id = $2",
+            [docLabelIds, auth.user.id]
+          )
+        : Promise.resolve({
+            rows: [] as Array<{
+              id: string;
+              title: string;
+              edition: string;
+              version_number: number;
+            }>,
+          }),
+    ]);
+
+    const formatDocLbl = (id?: string | null) => {
+      if (!id) return null;
+      const found = docLabelsRes.rows.find((d) => d.id === id);
+      return found ? `${found.title} (${found.edition}, v${found.version_number})` : null;
+    };
 
     const citationMap = new Map<string, Citation>();
     for (const p of passages) {
@@ -352,11 +390,14 @@ export async function POST(req: NextRequest) {
       mode: data.mode,
       primaryBankName: primaryBank.name,
       compareBankName,
+      primaryDocLabel: formatDocLbl(data.documentId),
+      compareDocLabel: formatDocLbl(data.compareDocumentId),
       evidence: passages.map((p) => ({
         citation: p.citation,
         content: p.content,
         visionSummary: p.visionSummary,
       })),
+      boqItems,
       history: orderedHistory.map((m) => ({ role: m.role, content: m.content })),
       liveVisionImages: data.liveVisionImages?.map((img) => ({
         bankName: img.bankName,

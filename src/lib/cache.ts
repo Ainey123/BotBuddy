@@ -164,6 +164,7 @@ export function buildRagCacheKey(params: {
   compareBankId?: string | null;
   documentId?: string | null;
   compareDocumentId?: string | null;
+  categoryFilter?: string | null;
   language: Language;
   question: string;
   scopeVersion: string;
@@ -176,6 +177,7 @@ export function buildRagCacheKey(params: {
     params.compareBankId || "-",
     params.documentId || "-",
     params.compareDocumentId || "-",
+    params.categoryFilter || "all",
     params.language,
     normalizeQueryKey(params.question),
     params.historyContextKey || "-",

@@ -9,6 +9,7 @@ import {
   embedTexts,
   GeminiRateLimitError,
 } from "@/lib/gemini";
+import { isOwnerRequest } from "@/lib/owner-guard";
 import { chunkPageContent } from "@/lib/pdf-heuristics";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -110,6 +111,23 @@ export async function POST(
       .filter(Boolean)
       .join("\n\n")
       .trim();
+
+    const canPersistToSharedDb =
+      auth.user.email !== "workspace@botbuddy.local" || (await isOwnerRequest(req));
+
+    // Public visitors receive live read-only Vision inspection without modifying approved DB records
+    if (!canPersistToSharedDb) {
+      return NextResponse.json({
+        ok: true,
+        readOnly: true,
+        pageNumber,
+        sectionTitle,
+        visionSummary,
+        extractedText: vision.extractedText,
+        materialsAndSpecs: vision.materialsAndSpecs,
+        hasUnreadableDetails: vision.hasUnreadableDetails,
+      });
+    }
 
     await query(
       `INSERT INTO botbuddy_document_pages (

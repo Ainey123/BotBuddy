@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const createBankSchema = z.object({
   name: z.string().trim().min(2).max(120),
@@ -74,6 +75,8 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
 
   try {
     const body = await req.json();

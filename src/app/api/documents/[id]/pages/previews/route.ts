@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 export const maxDuration = 60;
 
@@ -52,6 +53,8 @@ export async function POST(
 ) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
   const { id: documentId } = await context.params;
 
   try {

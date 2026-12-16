@@ -6,6 +6,7 @@ import {
   extractSinglePdfPage,
   getPdfJs,
 } from "@/lib/pdf-client";
+import type { DocumentCategory, DocumentLifecycleStatus } from "@/types/botbuddy";
 
 export interface PdfUploadProgress {
   stage: string;
@@ -48,9 +49,14 @@ export async function uploadAndIndexPdf(params: {
   userId: string;
   bankId: string;
   title?: string;
+  documentFamily?: string;
   edition?: string;
+  versionNumber?: number;
   editionYear?: number | null;
-  replaceDocumentId?: string | null;
+  publicationDate?: string | null;
+  lifecycleStatus?: DocumentLifecycleStatus;
+  category?: DocumentCategory;
+  documentType?: string;
   enableAutoVision?: boolean;
   onProgress: (p: PdfUploadProgress) => void;
 }): Promise<{
@@ -98,7 +104,7 @@ export async function uploadAndIndexPdf(params: {
     const totalPages: number = pdfDoc.numPages;
 
     onProgress({
-      stage: `Checking duplicates & initializing index (${totalPages} pages)...`,
+      stage: `Checking duplicates & initializing versioned index (${totalPages} pages)...`,
       percent: 8,
       pagesDone: 0,
       totalPages,
@@ -113,12 +119,17 @@ export async function uploadAndIndexPdf(params: {
         bankId,
         title: docTitle,
         originalFilename: file.name,
+        documentFamily: params.documentFamily?.trim() || undefined,
         edition: docEdition,
+        versionNumber: params.versionNumber,
         editionYear: docYear,
+        publicationDate: params.publicationDate || null,
+        lifecycleStatus: params.lifecycleStatus || "latest",
+        category: params.category || "architectural_manual",
+        documentType: params.documentType,
         fileHash,
         fileSizeBytes: file.size,
         pageCount: totalPages,
-        replaceDocumentId: params.replaceDocumentId || null,
       }),
     });
 

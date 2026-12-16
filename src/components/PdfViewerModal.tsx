@@ -214,9 +214,22 @@ export function PdfViewerModal({
         setVisionError(data.error || "Vision inspection failed.");
         return;
       }
-      await fetchPageMeta(pageNumber);
+      if (data.readOnly) {
+        setPageMeta((prev) => ({
+          pageNumber,
+          pageLabel: prev?.pageLabel || null,
+          sectionTitle: data.sectionTitle || prev?.sectionTitle || null,
+          extractedText: prev?.extractedText || "",
+          ocrText: data.extractedText || "",
+          visionSummary: data.visionSummary || "",
+          extractionMethod: "vision",
+          hasVisualContent: true,
+        }));
+      } else {
+        await fetchPageMeta(pageNumber);
+        onVisionUpdated?.();
+      }
       setActiveTab("vision");
-      onVisionUpdated?.();
     } catch {
       setVisionError("Unable to inspect page with Vision AI.");
     } finally {

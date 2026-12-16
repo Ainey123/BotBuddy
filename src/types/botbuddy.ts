@@ -1,5 +1,81 @@
 export type Language = "en" | "ur";
 
+export type DocumentCategory =
+  | "architectural_manual"
+  | "boq"
+  | "technical_spec"
+  | "material_spec"
+  | "electrical_manual"
+  | "furniture_spec"
+  | "construction_drawing"
+  | "other";
+
+export type DocumentLifecycleStatus = "latest" | "archived" | "draft";
+
+export type ConversationMode =
+  | "single_bank"
+  | "latest_version"
+  | "single_document"
+  | "compare_documents"
+  | "compare_boq_manual"
+  | "compare_banks";
+
+export const DOCUMENT_CATEGORIES: Array<{
+  value: DocumentCategory;
+  labelEn: string;
+  labelUr: string;
+  defaultType: string;
+}> = [
+  {
+    value: "architectural_manual",
+    labelEn: "Architectural / Branch Design Manual",
+    labelUr: "Architectural / Branch Design Manual",
+    defaultType: "manual",
+  },
+  {
+    value: "boq",
+    labelEn: "BOQ (Bill of Quantities)",
+    labelUr: "BOQ (Bill of Quantities)",
+    defaultType: "boq",
+  },
+  {
+    value: "technical_spec",
+    labelEn: "Technical Specifications",
+    labelUr: "Technical Specifications",
+    defaultType: "specification",
+  },
+  {
+    value: "material_spec",
+    labelEn: "Material Specifications",
+    labelUr: "Material Specifications",
+    defaultType: "specification",
+  },
+  {
+    value: "electrical_manual",
+    labelEn: "Electrical / MEP Manual",
+    labelUr: "Electrical / MEP Manual",
+    defaultType: "manual",
+  },
+  {
+    value: "furniture_spec",
+    labelEn: "Furniture Specifications",
+    labelUr: "Furniture Specifications",
+    defaultType: "specification",
+  },
+  {
+    value: "construction_drawing",
+    labelEn: "Construction Drawings",
+    labelUr: "Construction Drawings",
+    defaultType: "drawing",
+  },
+  {
+    value: "other",
+    labelEn: "Other Bank Document",
+    labelUr: "Deegar Bank Document",
+    defaultType: "other",
+  },
+];
+
 export interface UserProfile {
   id: string;
   email: string;
@@ -38,8 +114,15 @@ export interface DocumentRecord {
   bankName?: string;
   title: string;
   originalFilename: string;
+  documentFamily: string;
   edition: string;
+  versionNumber: number;
   editionYear: number | null;
+  publicationDate: string | null;
+  lifecycleStatus: DocumentLifecycleStatus;
+  category: DocumentCategory;
+  documentType: string;
+  isApproved: boolean;
   fileHash: string;
   fileSizeBytes: number;
   mimeType: string;
@@ -50,6 +133,7 @@ export interface DocumentRecord {
   ocrPagesCount: number;
   visualPagesCount: number;
   chunkCount: number;
+  boqItemCount?: number;
   status: DocumentStatus;
   errorMessage: string | null;
   metadata: Record<string, unknown>;
@@ -66,10 +150,32 @@ export interface VisualRegion {
   h: number;
 }
 
+export interface BoqItemRecord {
+  id?: string;
+  documentId?: string;
+  documentTitle?: string;
+  edition?: string;
+  pageNumber: number;
+  rowIndex: number;
+  sectionHeading: string | null;
+  itemNo: string | null;
+  description: string;
+  unit: string | null;
+  quantity: number | null;
+  rate: number | null;
+  total: number | null;
+  rawRow: string;
+}
+
 export interface Citation {
   documentId: string;
   documentTitle: string;
+  documentFamily?: string | null;
   edition: string;
+  versionNumber?: number;
+  publicationDate?: string | null;
+  lifecycleStatus?: DocumentLifecycleStatus;
+  category?: DocumentCategory;
   bankId: string;
   bankName: string;
   pageNumber: number;
@@ -97,7 +203,7 @@ export interface ConversationRecord {
   documentTitle?: string | null;
   compareDocumentId: string | null;
   compareDocumentTitle?: string | null;
-  mode: "single_bank" | "single_document" | "compare_documents" | "compare_banks";
+  mode: ConversationMode;
   title: string;
   language: Language;
   messageCount?: number;
@@ -120,6 +226,9 @@ export interface PageSearchResult {
   documentId: string;
   documentTitle: string;
   edition: string;
+  versionNumber?: number;
+  lifecycleStatus?: DocumentLifecycleStatus;
+  category?: DocumentCategory;
   bankId: string;
   bankName: string;
   pageNumber: number;

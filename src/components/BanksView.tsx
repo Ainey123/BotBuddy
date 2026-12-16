@@ -3,8 +3,10 @@
 import React, { useState } from "react";
 import {
   Building2,
+  FileText,
   FileUp,
   Loader2,
+  Lock,
   MessageSquare,
   Plus,
   Shield,
@@ -16,6 +18,7 @@ import type { BankRecord, Language } from "@/types/botbuddy";
 interface BanksViewProps {
   banks: BankRecord[];
   language: Language;
+  isOwner: boolean;
   onRefresh: () => Promise<void>;
   onOpenAssistantForBank: (bankId: string) => void;
   onOpenUploadForBank: (bankId: string) => void;
@@ -68,6 +71,7 @@ const ACCENT_SWATCHES = [
 export function BanksView({
   banks,
   language,
+  isOwner,
   onRefresh,
   onOpenAssistantForBank,
   onOpenUploadForBank,
@@ -166,137 +170,147 @@ export function BanksView({
         </div>
       )}
 
-      {/* Quick Presets */}
-      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
-        <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] mb-3">
-          {t.quickPresets}
+      {!isOwner && (
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--text-secondary)] flex items-center gap-2.5">
+          <Lock className="h-4 w-4 text-teal-500 shrink-0" />
+          <span>{t.readOnlyNote}</span>
         </div>
-        <div className="flex flex-wrap gap-2">
-          {BANK_PRESETS.map((preset) => {
-            const exists = existingNames.has(preset.name.toLowerCase());
-            return (
-              <button
-                key={preset.name}
-                type="button"
-                disabled={exists || saving}
-                onClick={() => createBankPayload(preset)}
-                className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold border transition ${
-                  exists
-                    ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] opacity-60 cursor-not-allowed"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 hover:bg-teal-500/10 cursor-pointer"
-                }`}
-              >
-                <span
-                  className="h-2.5 w-2.5 rounded-full shrink-0"
-                  style={{ backgroundColor: preset.accentColor }}
-                />
-                <span>{preset.name}</span>
-                {!exists && <Plus className="h-3.5 w-3.5 text-teal-500" />}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      )}
 
-      {/* Add Any Custom Bank Form */}
-      <form
-        onSubmit={handleSubmit}
-        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6 space-y-4"
-      >
-        <div className="flex items-center gap-2 font-semibold text-sm">
-          <Plus className="h-4 w-4 text-teal-500" />
-          {t.addNew}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-              {t.bankName} *
-            </label>
-            <input
-              type="text"
-              required
-              minLength={2}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g., Standard Chartered, Allied Bank, Askari Bank..."
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-              {t.shortCode}
-            </label>
-            <input
-              type="text"
-              maxLength={20}
-              value={shortCode}
-              onChange={(e) => setShortCode(e.target.value.toUpperCase())}
-              placeholder="e.g., SCB"
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm font-mono outline-none focus:border-teal-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-              {t.accentColor}
-            </label>
-            <div className="flex items-center gap-1.5 py-1.5 flex-wrap">
-              {ACCENT_SWATCHES.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  onClick={() => setAccentColor(c)}
-                  className={`h-6 w-6 rounded-full transition cursor-pointer ${
-                    accentColor === c ? "ring-2 ring-offset-2 ring-teal-500 ring-offset-[var(--bg-surface)] scale-110" : ""
-                  }`}
-                  style={{ backgroundColor: c }}
-                  aria-label={`Accent ${c}`}
-                />
-              ))}
+      {/* Owner-Only Quick Presets & Custom Bank Form */}
+      {isOwner && (
+        <>
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5">
+            <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)] mb-3">
+              {t.quickPresets}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {BANK_PRESETS.map((preset) => {
+                const exists = existingNames.has(preset.name.toLowerCase());
+                return (
+                  <button
+                    key={preset.name}
+                    type="button"
+                    disabled={exists || saving}
+                    onClick={() => createBankPayload(preset)}
+                    className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold border transition ${
+                      exists
+                        ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] opacity-60 cursor-not-allowed"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 hover:bg-teal-500/10 cursor-pointer"
+                    }`}
+                  >
+                    <span
+                      className="h-2.5 w-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: preset.accentColor }}
+                    />
+                    <span>{preset.name}</span>
+                    {!exists && <Plus className="h-3.5 w-3.5 text-teal-500" />}
+                  </button>
+                );
+              })}
             </div>
           </div>
-        </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          <div>
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-              {t.description}
-            </label>
-            <input
-              type="text"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Branch design manuals, SOPs, fee schedules..."
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-              Logo URL (Optional)
-            </label>
-            <input
-              type="url"
-              value={logoUrl}
-              onChange={(e) => setLogoUrl(e.target.value)}
-              placeholder="https://..."
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
-            />
-          </div>
-        </div>
-
-        <div className="flex justify-end">
-          <button
-            type="submit"
-            disabled={saving || !name.trim()}
-            className="rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white font-semibold text-sm px-5 py-2.5 flex items-center gap-2 transition cursor-pointer"
+          <form
+            onSubmit={handleSubmit}
+            className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6 space-y-4"
           >
-            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-            {t.saveBank}
-          </button>
-        </div>
-      </form>
+            <div className="flex items-center gap-2 font-semibold text-sm">
+              <Plus className="h-4 w-4 text-teal-500" />
+              {t.addNew}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.bankName} *
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g., Standard Chartered, Allied Bank, Askari Bank..."
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.shortCode}
+                </label>
+                <input
+                  type="text"
+                  maxLength={20}
+                  value={shortCode}
+                  onChange={(e) => setShortCode(e.target.value.toUpperCase())}
+                  placeholder="e.g., SCB"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm font-mono outline-none focus:border-teal-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.accentColor}
+                </label>
+                <div className="flex items-center gap-1.5 py-1.5 flex-wrap">
+                  {ACCENT_SWATCHES.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setAccentColor(c)}
+                      className={`h-6 w-6 rounded-full transition cursor-pointer ${
+                        accentColor === c ? "ring-2 ring-offset-2 ring-teal-500 ring-offset-[var(--bg-surface)] scale-110" : ""
+                      }`}
+                      style={{ backgroundColor: c }}
+                      aria-label={`Accent ${c}`}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.description}
+                </label>
+                <input
+                  type="text"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Branch design manuals, BOQs, SOPs, fee schedules..."
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  Logo URL (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={logoUrl}
+                  onChange={(e) => setLogoUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={saving || !name.trim()}
+                className="rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white font-semibold text-sm px-5 py-2.5 flex items-center gap-2 transition cursor-pointer"
+              >
+                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                {t.saveBank}
+              </button>
+            </div>
+          </form>
+        </>
+      )}
 
       {/* Bank Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -332,15 +346,17 @@ export function BanksView({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteBank(bank)}
-                  disabled={deletingId === bank.id}
-                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-red-500 hover:bg-red-500/10 transition cursor-pointer"
-                  title={t.deleteBank}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+                {isOwner && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteBank(bank)}
+                    disabled={deletingId === bank.id}
+                    className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-red-500 hover:bg-red-500/10 transition cursor-pointer"
+                    title={t.deleteBank}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
               </div>
 
               {bank.description && (
@@ -371,8 +387,17 @@ export function BanksView({
                 onClick={() => onOpenUploadForBank(bank.id)}
                 className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 py-2 px-3 text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
               >
-                <FileUp className="h-3.5 w-3.5 text-teal-500" />
-                {t.uploadForBank}
+                {isOwner ? (
+                  <>
+                    <FileUp className="h-3.5 w-3.5 text-teal-500" />
+                    {t.uploadForBank}
+                  </>
+                ) : (
+                  <>
+                    <FileText className="h-3.5 w-3.5 text-teal-500" />
+                    {t.viewDocuments}
+                  </>
+                )}
               </button>
               <button
                 type="button"

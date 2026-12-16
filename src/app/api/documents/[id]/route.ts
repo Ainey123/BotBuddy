@@ -3,11 +3,35 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const patchDocSchema = z.object({
   title: z.string().trim().min(2).max(240).optional(),
+  documentFamily: z.string().trim().min(2).max(200).optional(),
   edition: z.string().trim().min(1).max(120).optional(),
+  versionNumber: z.number().int().min(1).max(1000).optional(),
   editionYear: z.number().int().min(1990).max(2100).optional().nullable(),
+  publicationDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional()
+    .nullable()
+    .or(z.literal("")),
+  lifecycleStatus: z.enum(["latest", "archived", "draft"]).optional(),
+  category: z
+    .enum([
+      "architectural_manual",
+      "boq",
+      "technical_spec",
+      "material_spec",
+      "electrical_manual",
+      "furniture_spec",
+      "construction_drawing",
+      "other",
+    ])
+    .optional(),
+  documentType: z.string().trim().min(1).max(60).optional(),
+  isApproved: z.boolean().optional(),
   storageKey: z.string().trim().max(1000).optional().nullable(),
   status: z.enum(["uploading", "queued", "processing", "ready", "failed"]).optional(),
   errorMessage: z.string().max(1000).optional().nullable(),
@@ -111,6 +135,8 @@ export async function PATCH(
 ) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
 
   try {
@@ -127,13 +153,41 @@ export async function PATCH(
       params.push(parsed.data.title);
       sets.push(`title = $${params.length}`);
     }
+    if (parsed.data.documentFamily !== undefined) {
+      params.push(parsed.data.documentFamily);
+      sets.push(`document_family = $${params.length}`);
+    }
     if (parsed.data.edition !== undefined) {
       params.push(parsed.data.edition);
       sets.push(`edition = $${params.length}`);
     }
+    if (parsed.data.versionNumber !== undefined) {
+      params.push(parsed.data.versionNumber);
+      sets.push(`version_number = $${params.length}`);
+    }
     if (parsed.data.editionYear !== undefined) {
       params.push(parsed.data.editionYear);
       sets.push(`edition_year = $${params.length}`);
+    }
+    if (parsed.data.publicationDate !== undefined) {
+      params.push(parsed.data.publicationDate || null);
+      sets.push(`publication_date = $${params.length}::date`);
+    }
+    if (parsed.data.lifecycleStatus !== undefined) {
+      params.push(parsed.data.lifecycleStatus);
+      sets.push(`lifecycle_status = $${params.length}`);
+    }
+    if (parsed.data.category !== undefined) {
+      params.push(parsed.data.category);
+      sets.push(`category = $${params.length}`);
+    }
+    if (parsed.data.documentType !== undefined) {
+      params.push(parsed.data.documentType);
+      sets.push(`document_type = $${params.length}`);
+    }
+    if (parsed.data.isApproved !== undefined) {
+      params.push(parsed.data.isApproved);
+      sets.push(`is_approved = $${params.length}`);
     }
     if (parsed.data.storageKey !== undefined) {
       params.push(parsed.data.storageKey);
@@ -153,11 +207,17 @@ export async function PATCH(
     }
 
     params.push(id, auth.user.id);
-    const res = await query<{ id: string; status: string }>(
+    const res = await query<{
+      id: string;
+      bank_id: string;
+      document_family: string;
+      lifecycle_status: string;
+      status: string;
+    }>(
       `UPDATE botbuddy_documents
        SET ${sets.join(", ")}, updated_at = NOW()
        WHERE id = $${params.length - 1} AND user_id = $${params.length}
-       RETURNING id, status`,
+       RETURNING id, bank_id, document_family, lifecycle_status, status`,
       params
     );
 
@@ -165,7 +225,27 @@ export async function PATCH(
       return NextResponse.json({ error: "Document not found." }, { status: 404 });
     }
 
-    return NextResponse.json({ updated: true, id: res.rows[0].id, status: res.rows[0].status });
+    const updatedDoc = res.rows[0];
+    // If promoted to 'latest', automatically archive other 'latest' editions in the same family
+    if (parsed.data.lifecycleStatus === "latest" && updatedDoc.document_family) {
+      await query(
+        `UPDATE botbuddy_documents
+         SET lifecycle_status = 'archived', updated_at = NOW()
+         WHERE user_id = $1
+           AND bank_id = $2
+           AND id <> $3
+           AND LOWER(document_family) = LOWER($4)
+           AND lifecycle_status = 'latest'`,
+        [auth.user.id, updatedDoc.bank_id, updatedDoc.id, updatedDoc.document_family]
+      );
+    }
+
+    return NextResponse.json({
+      updated: true,
+      id: updatedDoc.id,
+      status: updatedDoc.status,
+      lifecycleStatus: updatedDoc.lifecycle_status,
+    });
   } catch (err) {
     console.error("Patch document error:", err instanceof Error ? err.message : "unknown");
     return NextResponse.json({ error: "Failed to update document." }, { status: 500 });
@@ -173,11 +253,13 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
 
   try {

@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const updateBankSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
@@ -66,6 +67,8 @@ export async function PATCH(
 ) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
 
   try {
@@ -147,11 +150,13 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
 
   try {

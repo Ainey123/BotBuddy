@@ -2,22 +2,84 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const MAX_FILE_SIZE_BYTES = 260 * 1024 * 1024; // 260 MB
+
+const CATEGORY_VALUES = [
+  "architectural_manual",
+  "boq",
+  "technical_spec",
+  "material_spec",
+  "electrical_manual",
+  "furniture_spec",
+  "construction_drawing",
+  "other",
+] as const;
 
 const createDocumentSchema = z.object({
   bankId: z.string().uuid(),
   title: z.string().trim().min(2).max(240),
   originalFilename: z.string().trim().min(1).max(260),
-  edition: z.string().trim().min(1).max(120).optional().default("Standard Edition"),
+  documentFamily: z.string().trim().min(2).max(200).optional(),
+  edition: z.string().trim().min(1).max(120).optional().default("1st Edition"),
+  versionNumber: z.number().int().min(1).max(1000).optional(),
   editionYear: z.number().int().min(1990).max(2100).optional().nullable(),
+  publicationDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional()
+    .nullable()
+    .or(z.literal("")),
+  lifecycleStatus: z.enum(["latest", "archived", "draft"]).optional().default("latest"),
+  category: z.enum(CATEGORY_VALUES).optional().default("architectural_manual"),
+  documentType: z.string().trim().min(1).max(60).optional(),
+  isApproved: z.boolean().optional().default(true),
   fileHash: z.string().trim().min(16).max(128),
   fileSizeBytes: z.number().int().positive().max(MAX_FILE_SIZE_BYTES),
   pageCount: z.number().int().min(1).max(5000),
   storageKey: z.string().trim().max(1000).optional().nullable(),
-  replaceDocumentId: z.string().uuid().optional().nullable(),
   allowDuplicate: z.boolean().optional().default(false),
 });
+
+function inferDocumentType(category: string): string {
+  switch (category) {
+    case "boq":
+      return "boq";
+    case "architectural_manual":
+    case "electrical_manual":
+      return "manual";
+    case "technical_spec":
+    case "material_spec":
+    case "furniture_spec":
+      return "specification";
+    case "construction_drawing":
+      return "drawing";
+    default:
+      return "other";
+  }
+}
+
+function inferFamilyName(title: string): string {
+  return (
+    title
+      .replace(
+        /\b(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\s+edition\b/gi,
+        ""
+      )
+      .replace(/\b(?:v|ver|version|rev|edition)\s*\.?\s*\d+(?:\.\d+)?\b/gi, "")
+      .replace(/\b(19|20)\d{2}\b/g, "")
+      .replace(/[-–—_()]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || title.trim()
+  );
+}
+
+function formatDateOnly(val: Date | string | null): string | null {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  return String(val).slice(0, 10);
+}
 
 export async function GET(req: NextRequest) {
   const auth = await requireAuth();
@@ -27,9 +89,15 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const bankId = searchParams.get("bankId");
     const status = searchParams.get("status");
+    const category = searchParams.get("category");
+    const lifecycleStatus = searchParams.get("lifecycleStatus");
+    const documentFamily = searchParams.get("documentFamily");
     const search = searchParams.get("q")?.trim();
     const page = Math.max(1, Number.parseInt(searchParams.get("page") || "1", 10) || 1);
-    const pageSize = Math.min(50, Math.max(1, Number.parseInt(searchParams.get("pageSize") || "25", 10) || 25));
+    const pageSize = Math.min(
+      50,
+      Math.max(1, Number.parseInt(searchParams.get("pageSize") || "30", 10) || 30)
+    );
     const offset = (page - 1) * pageSize;
 
     const where: string[] = ["d.user_id = $1"];
@@ -43,10 +111,22 @@ export async function GET(req: NextRequest) {
       params.push(status);
       where.push(`d.status = $${params.length}`);
     }
+    if (category && category !== "all") {
+      params.push(category);
+      where.push(`d.category = $${params.length}`);
+    }
+    if (lifecycleStatus && lifecycleStatus !== "all") {
+      params.push(lifecycleStatus);
+      where.push(`d.lifecycle_status = $${params.length}`);
+    }
+    if (documentFamily) {
+      params.push(documentFamily);
+      where.push(`d.document_family = $${params.length}`);
+    }
     if (search) {
       params.push(`%${search}%`);
       where.push(
-        `(d.title ILIKE $${params.length} OR d.edition ILIKE $${params.length} OR d.original_filename ILIKE $${params.length} OR b.name ILIKE $${params.length})`
+        `(d.title ILIKE $${params.length} OR d.edition ILIKE $${params.length} OR COALESCE(d.document_family, '') ILIKE $${params.length} OR d.original_filename ILIKE $${params.length} OR b.name ILIKE $${params.length})`
       );
     }
 
@@ -66,8 +146,15 @@ export async function GET(req: NextRequest) {
       bank_name: string;
       title: string;
       original_filename: string;
+      document_family: string | null;
       edition: string;
+      version_number: number;
       edition_year: number | null;
+      publication_date: Date | string | null;
+      lifecycle_status: "latest" | "archived" | "draft";
+      category: (typeof CATEGORY_VALUES)[number];
+      document_type: string;
+      is_approved: boolean;
       file_hash: string;
       file_size_bytes: string;
       mime_type: string;
@@ -78,6 +165,7 @@ export async function GET(req: NextRequest) {
       ocr_pages_count: number;
       visual_pages_count: number;
       chunk_count: number;
+      boq_item_count: string;
       status: string;
       error_message: string | null;
       metadata: Record<string, unknown>;
@@ -85,11 +173,12 @@ export async function GET(req: NextRequest) {
       updated_at: Date;
     }>(
       `SELECT
-        d.*, b.name AS bank_name
+        d.*, b.name AS bank_name,
+        (SELECT count(*)::text FROM botbuddy_boq_items bi WHERE bi.document_id = d.id) AS boq_item_count
        FROM botbuddy_documents d
        JOIN botbuddy_banks b ON b.id = d.bank_id
        WHERE ${where.join(" AND ")}
-       ORDER BY d.created_at DESC
+       ORDER BY d.lifecycle_status = 'latest' DESC, d.version_number DESC, d.created_at DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params
     );
@@ -105,8 +194,15 @@ export async function GET(req: NextRequest) {
         bankName: r.bank_name,
         title: r.title,
         originalFilename: r.original_filename,
+        documentFamily: r.document_family || r.title,
         edition: r.edition,
+        versionNumber: r.version_number || 1,
         editionYear: r.edition_year,
+        publicationDate: formatDateOnly(r.publication_date),
+        lifecycleStatus: r.lifecycle_status || "latest",
+        category: r.category || "architectural_manual",
+        documentType: r.document_type || "manual",
+        isApproved: r.is_approved !== false,
         fileHash: r.file_hash,
         fileSizeBytes: Number(r.file_size_bytes),
         mimeType: r.mime_type,
@@ -117,6 +213,7 @@ export async function GET(req: NextRequest) {
         ocrPagesCount: r.ocr_pages_count,
         visualPagesCount: r.visual_pages_count,
         chunkCount: r.chunk_count,
+        boqItemCount: Number(r.boq_item_count || 0),
         status: r.status,
         errorMessage: r.error_message,
         metadata: r.metadata || {},
@@ -134,6 +231,9 @@ export async function POST(req: NextRequest) {
   const auth = await requireAuth();
   if (auth.error) return auth.error;
 
+  const ownerDeny = await requireOwnerForMutation(req, auth.user);
+  if (ownerDeny) return ownerDeny;
+
   try {
     const body = await req.json();
     const parsed = createDocumentSchema.safeParse(body);
@@ -149,7 +249,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Only PDF files are accepted." }, { status: 400 });
     }
 
-    // Verify bank ownership
     const bankCheck = await query<{ id: string; name: string }>(
       "SELECT id, name FROM botbuddy_banks WHERE id = $1 AND user_id = $2",
       [data.bankId, auth.user.id]
@@ -158,8 +257,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Selected bank not found." }, { status: 404 });
     }
 
-    // Duplicate detection by SHA-256 hash within the same user + bank (ignore failed uploads so user can retry cleanly)
-    if (!data.allowDuplicate && !data.replaceDocumentId) {
+    if (!data.allowDuplicate) {
       const dupCheck = await query<{
         id: string;
         title: string;
@@ -185,81 +283,39 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // If replacing an existing document in-place, clear its previous pages/chunks cleanly
-    if (data.replaceDocumentId) {
-      const existing = await query<{ id: string }>(
-        "SELECT id FROM botbuddy_documents WHERE id = $1 AND user_id = $2 AND bank_id = $3",
-        [data.replaceDocumentId, auth.user.id, data.bankId]
-      );
-      if (existing.rows.length === 0) {
-        return NextResponse.json({ error: "Document to replace was not found." }, { status: 404 });
+    const familyName = (data.documentFamily || "").trim() || inferFamilyName(data.title);
+    const docType = (data.documentType || "").trim() || inferDocumentType(data.category);
+    const pubDate = data.publicationDate ? data.publicationDate : null;
+
+    // Determine next sequential version number within (bank, family) if not explicitly provided
+    const familyRes = await query<{ max_ver: string | null }>(
+      `SELECT MAX(version_number)::text AS max_ver
+       FROM botbuddy_documents
+       WHERE user_id = $1 AND bank_id = $2 AND LOWER(COALESCE(document_family, title)) = LOWER($3) AND status <> 'failed'`,
+      [auth.user.id, data.bankId, familyName]
+    );
+    const existingMaxVersion = Number(familyRes.rows[0]?.max_ver || 0);
+    const resolvedVersionNumber =
+      data.versionNumber ?? (existingMaxVersion > 0 ? existingMaxVersion + 1 : 1);
+
+    // IMPORTANT: Never overwrite or delete older editions!
+    // If the new version is marked 'latest' (and >= existing versions), automatically archive older editions in the same family.
+    let resolvedLifecycle: "latest" | "archived" | "draft" = data.lifecycleStatus;
+    if (resolvedLifecycle === "latest" && existingMaxVersion > 0) {
+      if (resolvedVersionNumber >= existingMaxVersion) {
+        await query(
+          `UPDATE botbuddy_documents
+           SET lifecycle_status = 'archived', updated_at = NOW()
+           WHERE user_id = $1
+             AND bank_id = $2
+             AND LOWER(COALESCE(document_family, title)) = LOWER($3)
+             AND lifecycle_status = 'latest'`,
+          [auth.user.id, data.bankId, familyName]
+        );
+      } else {
+        // Uploading an older historical edition (e.g., 1st Edition after 2nd Edition already exists) -> archive it automatically!
+        resolvedLifecycle = "archived";
       }
-
-      await query("DELETE FROM botbuddy_document_pages WHERE document_id = $1 AND user_id = $2", [
-        data.replaceDocumentId,
-        auth.user.id,
-      ]);
-      await query("DELETE FROM botbuddy_document_chunks WHERE document_id = $1 AND user_id = $2", [
-        data.replaceDocumentId,
-        auth.user.id,
-      ]);
-
-      const updated = await query<{
-        id: string;
-        status: string;
-        created_at: Date;
-        updated_at: Date;
-      }>(
-        `UPDATE botbuddy_documents
-         SET title = $1,
-             original_filename = $2,
-             edition = $3,
-             edition_year = $4,
-             file_hash = $5,
-             file_size_bytes = $6,
-             page_count = $7,
-             storage_key = COALESCE($8, storage_key),
-             processed_pages = 0,
-             ocr_pages_count = 0,
-             visual_pages_count = 0,
-             chunk_count = 0,
-             status = 'processing',
-             error_message = NULL,
-             updated_at = NOW()
-         WHERE id = $9 AND user_id = $10
-         RETURNING id, status, created_at, updated_at`,
-        [
-          data.title,
-          data.originalFilename,
-          data.edition,
-          data.editionYear ?? null,
-          data.fileHash,
-          data.fileSizeBytes,
-          data.pageCount,
-          data.storageKey || null,
-          data.replaceDocumentId,
-          auth.user.id,
-        ]
-      );
-
-      await query(
-        `INSERT INTO botbuddy_document_processing_jobs
-          (user_id, bank_id, document_id, status, total_pages, processed_pages, started_at)
-         VALUES ($1, $2, $3, 'running', $4, 0, NOW())`,
-        [auth.user.id, data.bankId, data.replaceDocumentId, data.pageCount]
-      );
-
-      return NextResponse.json({
-        document: {
-          id: updated.rows[0].id,
-          bankId: data.bankId,
-          bankName: bankCheck.rows[0].name,
-          title: data.title,
-          edition: data.edition,
-          pageCount: data.pageCount,
-          status: updated.rows[0].status,
-        },
-      });
     }
 
     const created = await query<{
@@ -268,19 +324,34 @@ export async function POST(req: NextRequest) {
       updated_at: Date;
     }>(
       `INSERT INTO botbuddy_documents (
-        user_id, bank_id, title, original_filename, edition, edition_year,
+        user_id, bank_id, title, original_filename, document_family,
+        edition, version_number, edition_year, publication_date,
+        lifecycle_status, category, document_type, is_approved,
         file_hash, file_size_bytes, mime_type, storage_key, storage_provider,
         page_count, status
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'application/pdf', $9, 'vercel_blob', $10, 'processing')
+      VALUES (
+        $1, $2, $3, $4, $5,
+        $6, $7, $8, $9::date,
+        $10, $11, $12, $13,
+        $14, $15, 'application/pdf', $16, 'vercel_blob',
+        $17, 'processing'
+      )
       RETURNING id, created_at, updated_at`,
       [
         auth.user.id,
         data.bankId,
         data.title,
         data.originalFilename,
+        familyName,
         data.edition,
-        data.editionYear ?? null,
+        resolvedVersionNumber,
+        data.editionYear ?? (pubDate ? Number.parseInt(pubDate.slice(0, 4), 10) : null),
+        pubDate,
+        resolvedLifecycle,
+        data.category,
+        docType,
+        data.isApproved,
         data.fileHash,
         data.fileSizeBytes,
         data.storageKey || null,
@@ -304,8 +375,15 @@ export async function POST(req: NextRequest) {
           bankName: bankCheck.rows[0].name,
           title: data.title,
           originalFilename: data.originalFilename,
+          documentFamily: familyName,
           edition: data.edition,
+          versionNumber: resolvedVersionNumber,
           editionYear: data.editionYear ?? null,
+          publicationDate: pubDate,
+          lifecycleStatus: resolvedLifecycle,
+          category: data.category,
+          documentType: docType,
+          isApproved: data.isApproved,
           fileHash: data.fileHash,
           fileSizeBytes: data.fileSizeBytes,
           pageCount: data.pageCount,

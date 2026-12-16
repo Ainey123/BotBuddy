@@ -11,6 +11,8 @@ export async function GET(req: NextRequest) {
     const q = searchParams.get("q") || "";
     const bankId = searchParams.get("bankId") || null;
     const documentId = searchParams.get("documentId") || null;
+    const category = searchParams.get("category") || null;
+    const lifecycleStatus = searchParams.get("lifecycleStatus") || null;
     const section = searchParams.get("section") || null;
     const pageRaw = searchParams.get("pageNumber");
     const pageNumber = pageRaw ? Number.parseInt(pageRaw, 10) : null;
@@ -21,6 +23,8 @@ export async function GET(req: NextRequest) {
       queryText: q,
       bankId,
       documentId,
+      category,
+      lifecycleStatus,
       sectionFilter: section,
       pageNumber: pageNumber && Number.isFinite(pageNumber) ? pageNumber : null,
       limit,
