@@ -14,7 +14,7 @@ const patchUserSchema = z.object({
   fullName: z.string().trim().min(2).max(120).optional(),
   isActive: z.boolean().optional(),
   branchId: z.string().uuid().optional(),
-  newPassword: z.string().min(8, "Password must be at least 8 characters").max(128).optional(),
+  newPassword: z.string().min(4, "PIN / password must be at least 4 characters").max(128).optional(),
 });
 
 export async function PATCH(

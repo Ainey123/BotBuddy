@@ -178,7 +178,7 @@ export function LoginView({
                 htmlFor="botbuddy-login-pw"
                 className="block text-xs font-semibold text-[var(--text-secondary)]"
               >
-                {t.auth.password}
+                PIN / Password
               </label>
               <div className="relative">
                 <input
@@ -188,7 +188,7 @@ export function LoginView({
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••••••"
+                  placeholder="••••••"
                   disabled={submitting}
                   className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] pl-4 pr-11 py-3 text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 disabled:opacity-60"
                 />

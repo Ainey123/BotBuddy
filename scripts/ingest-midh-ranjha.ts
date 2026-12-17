@@ -73,10 +73,10 @@ function appendEnvVarIfMissing(key: string, value: string) {
   fs.writeFileSync(envPath, `${current}${suffix}${key}=${value}\n`, "utf8");
 }
 
-function randomPassword(len = 18): string {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*";
-  const bytes = crypto.randomBytes(len);
-  return Array.from(bytes, (b) => chars[b % chars.length]).join("");
+function randomNumericPin(len = 6): string {
+  const min = Math.pow(10, Math.max(4, len) - 1);
+  const max = Math.pow(10, Math.max(4, len));
+  return String(crypto.randomInt(min, max));
 }
 
 async function runVisionWithBackoff(
@@ -183,7 +183,7 @@ async function main() {
     );
     let branchPw = process.env.MIDH_RANJHA_BRANCH_PASSWORD || process.env.MIDH_RANJHA_TEST_PASSWORD || "";
     if (!branchPw) {
-      branchPw = randomPassword(18);
+      branchPw = randomNumericPin(6);
       appendEnvVarIfMissing("MIDH_RANJHA_BRANCH_USERNAME", username);
       appendEnvVarIfMissing("MIDH_RANJHA_BRANCH_PASSWORD", branchPw);
     } else {

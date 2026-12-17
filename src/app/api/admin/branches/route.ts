@@ -20,7 +20,12 @@ const createBranchSchema = z.object({
     .regex(/^[a-zA-Z0-9._-]+$/, "Username may only contain letters, numbers, ., _, and -")
     .optional()
     .or(z.literal("")),
-  initialPassword: z.string().min(8).max(128).optional().or(z.literal("")),
+  initialPassword: z
+    .string()
+    .min(4, "PIN / password must be at least 4 characters")
+    .max(128)
+    .optional()
+    .or(z.literal("")),
   userFullName: z.string().trim().max(120).optional(),
 });
 
@@ -148,9 +153,9 @@ export async function POST(req: NextRequest) {
 
     const codeUpper = d.branchCode.toUpperCase();
     const wantLogin = Boolean(d.username && d.username.trim());
-    if (wantLogin && (!d.initialPassword || d.initialPassword.length < 8)) {
+    if (wantLogin && (!d.initialPassword || d.initialPassword.length < 4)) {
       return NextResponse.json(
-        { error: "Initial password must be at least 8 characters when creating a branch login." },
+        { error: "Initial PIN / password must be at least 4 characters when creating a branch login." },
         { status: 400 }
       );
     }

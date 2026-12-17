@@ -53,6 +53,38 @@ export async function POST(req: NextRequest) {
       .toLowerCase();
 
     const userRow = await findUserForLogin(identifier);
+
+    // Persistent DB-backed lockout (survives serverless cold starts, protects short numeric PINs)
+    const candidateNames = Array.from(
+      new Set(
+        [identifier, userRow?.username?.toLowerCase(), userRow?.email?.toLowerCase()].filter(
+          (v): v is string => Boolean(v)
+        )
+      )
+    );
+    const failStats = await query<{ acct_fails: string; ip_fails: string }>(
+      `SELECT
+         COUNT(*) FILTER (
+           WHERE LOWER(COALESCE(actor_username, '')) = ANY($1::text[])
+              OR ($3::text IS NOT NULL AND target_id = $3::text)
+         )::text AS acct_fails,
+         COUNT(*) FILTER (
+           WHERE $2 NOT IN ('unknown', 'local') AND ip_address = $2
+         )::text AS ip_fails
+       FROM botbuddy_audit_logs
+       WHERE action = 'login_failed'
+         AND created_at >= NOW() - INTERVAL '15 minutes'`,
+      [candidateNames, ip.slice(0, 64), userRow?.id ?? null]
+    );
+    const acctFails = Number(failStats.rows[0]?.acct_fails || 0);
+    const ipFails = Number(failStats.rows[0]?.ip_fails || 0);
+    if (acctFails >= 10 || ipFails >= 25) {
+      return NextResponse.json(
+        { error: "Too many failed sign-in attempts. Please wait 15 minutes and try again." },
+        { status: 429 }
+      );
+    }
+
     if (!userRow) {
       await logAuditEvent({
         actorUsernameFallback: identifier,

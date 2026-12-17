@@ -21,15 +21,10 @@ function upsertEnvVar(key: string, value: string): void {
   fs.writeFileSync(ENV_FILE, content, "utf8");
 }
 
-function generateStrongPassword(length = 20): string {
-  const alphabet =
-    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
-  const bytes = crypto.randomBytes(length);
-  let out = "";
-  for (let i = 0; i < length; i++) {
-    out += alphabet[bytes[i] % alphabet.length];
-  }
-  return out;
+function generateNumericPin(length = 6): string {
+  const min = Math.pow(10, Math.max(4, length) - 1);
+  const max = Math.pow(10, Math.max(4, length));
+  return String(crypto.randomInt(min, max));
 }
 
 async function main() {
@@ -41,7 +36,7 @@ async function main() {
 
   let generated = false;
   if (!password || forceReset) {
-    password = generateStrongPassword(20);
+    password = generateNumericPin(6);
     upsertEnvVar("SUPER_ADMIN_USERNAME", username);
     upsertEnvVar("SUPER_ADMIN_PASSWORD", password);
     generated = true;

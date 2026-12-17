@@ -13,7 +13,7 @@ const updateProfileSchema = z.object({
   preferredLanguage: z.enum(["en", "ur"]).optional(),
   preferredTheme: z.enum(["light", "dark", "system"]).optional(),
   currentPassword: z.string().min(1).max(200).optional(),
-  newPassword: z.string().min(8).max(200).optional(),
+  newPassword: z.string().min(4, "PIN / password must be at least 4 characters").max(200).optional(),
 });
 
 export async function GET(req: NextRequest) {

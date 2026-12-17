@@ -354,7 +354,7 @@ export function BotBuddyApp() {
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
-    if (!currentPassword || newPassword.length < 8 || pwBusy) return;
+    if (!currentPassword || newPassword.length < 4 || pwBusy) return;
     setPwBusy(true);
     setPwFeedback(null);
     try {
@@ -992,10 +992,10 @@ export function BotBuddyApp() {
                     <input
                       type="password"
                       required
-                      minLength={8}
+                      minLength={4}
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
-                      placeholder="New password (min 8 chars)"
+                      placeholder="New PIN / password (min 4, e.g. 12345)"
                       autoComplete="new-password"
                       className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 outline-none focus:border-teal-500"
                     />
@@ -1012,7 +1012,7 @@ export function BotBuddyApp() {
                   <div className="flex justify-end">
                     <button
                       type="submit"
-                      disabled={pwBusy || !currentPassword || newPassword.length < 8}
+                      disabled={pwBusy || !currentPassword || newPassword.length < 4}
                       className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                     >
                       {pwBusy ? "Updating..." : "Update Password"}

@@ -14,7 +14,7 @@ const createUserSchema = z.object({
     .regex(/^[a-zA-Z0-9._-]+$/, "Username may only contain letters, numbers, ., _, and -"),
   fullName: z.string().trim().min(2).max(120),
   email: z.string().trim().email().max(200).optional().or(z.literal("")),
-  password: z.string().min(8, "Password must be at least 8 characters").max(128),
+  password: z.string().min(4, "PIN / password must be at least 4 characters").max(128),
   isActive: z.boolean().optional().default(true),
 });
 

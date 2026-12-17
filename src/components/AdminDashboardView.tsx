@@ -59,15 +59,16 @@ interface AdminOverviewStats {
   totalConversations: number;
 }
 
-function generateStrongPassword(len = 14): string {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*";
+function generateNumericPin(len = 6): string {
   const arr = new Uint32Array(len);
   if (typeof crypto !== "undefined" && crypto.getRandomValues) {
     crypto.getRandomValues(arr);
   } else {
-    for (let i = 0; i < len; i++) arr[i] = Math.floor(Math.random() * chars.length);
+    for (let i = 0; i < len; i++) arr[i] = Math.floor(Math.random() * 1_000_000_000);
   }
-  return Array.from(arr, (n) => chars[n % chars.length]).join("");
+  return Array.from(arr, (n, idx) =>
+    idx === 0 ? String((n % 9) + 1) : String(n % 10)
+  ).join("");
 }
 
 export function AdminDashboardView({
@@ -226,7 +227,7 @@ export function AdminDashboardView({
     setBCluster("");
     setBStatus("active");
     setBUsername("");
-    setBPassword(generateStrongPassword(14));
+    setBPassword(generateNumericPin(6));
     setBranchModal({ mode: "create" });
   }
 
@@ -721,7 +722,7 @@ export function AdminDashboardView({
                                 `${br.bankName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${br.branchCode.toLowerCase()}`
                               );
                               setUFullName(`${br.name} (${br.branchCode})`);
-                              setUPassword(generateStrongPassword(14));
+                              setUPassword(generateNumericPin(6));
                             }}
                             title="Create Branch Login"
                             className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-indigo-500/50 cursor-pointer"
@@ -736,7 +737,7 @@ export function AdminDashboardView({
                                   id: primaryUser.id,
                                   label: primaryUser.username || primaryUser.email,
                                 });
-                                setNewPasswordDraft(generateStrongPassword(14));
+                                setNewPasswordDraft(generateNumericPin(6));
                               }}
                               title="Reset Password"
                               className="p-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500/50 cursor-pointer"
@@ -831,7 +832,7 @@ export function AdminDashboardView({
                           type="button"
                           onClick={() => {
                             setResetPwUser({ id: u.id, label: u.username || u.email });
-                            setNewPasswordDraft(generateStrongPassword(14));
+                            setNewPasswordDraft(generateNumericPin(6));
                           }}
                           className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500/50 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
@@ -1126,17 +1127,18 @@ export function AdminDashboardView({
                   </div>
                   <div>
                     <label className="block text-[var(--text-secondary)] mb-1">
-                      Initial Password (min 8)
+                      Initial PIN / Password (min 4)
                     </label>
                     <div className="flex gap-1.5">
                       <input
                         value={bPassword}
                         onChange={(e) => setBPassword(e.target.value)}
+                        placeholder="e.g. 12345"
                         className="flex-1 min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 font-mono outline-none focus:border-teal-500"
                       />
                       <button
                         type="button"
-                        onClick={() => setBPassword(generateStrongPassword(14))}
+                        onClick={() => setBPassword(generateNumericPin(6))}
                         className="px-2.5 py-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-semibold cursor-pointer"
                       >
                         Gen
@@ -1209,19 +1211,20 @@ export function AdminDashboardView({
               </div>
               <div>
                 <label className="block font-semibold text-[var(--text-secondary)] mb-1">
-                  Password (min 8 chars) *
+                  PIN / Password (min 4 digits) *
                 </label>
                 <div className="flex gap-1.5">
                   <input
                     required
-                    minLength={8}
+                    minLength={4}
                     value={uPassword}
                     onChange={(e) => setUPassword(e.target.value)}
+                    placeholder="e.g. 12345"
                     className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono outline-none focus:border-teal-500"
                   />
                   <button
                     type="button"
-                    onClick={() => setUPassword(generateStrongPassword(14))}
+                    onClick={() => setUPassword(generateNumericPin(6))}
                     className="px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-semibold cursor-pointer"
                   >
                     Generate
@@ -1271,14 +1274,15 @@ export function AdminDashboardView({
             <div className="flex gap-1.5">
               <input
                 required
-                minLength={8}
+                minLength={4}
                 value={newPasswordDraft}
                 onChange={(e) => setNewPasswordDraft(e.target.value)}
+                placeholder="e.g. 12345 (min 4 digits)"
                 className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-mono outline-none focus:border-teal-500"
               />
               <button
                 type="button"
-                onClick={() => setNewPasswordDraft(generateStrongPassword(14))}
+                onClick={() => setNewPasswordDraft(generateNumericPin(6))}
                 className="px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-semibold cursor-pointer"
               >
                 Generate
@@ -1294,7 +1298,7 @@ export function AdminDashboardView({
               </button>
               <button
                 type="submit"
-                disabled={savingPw || newPasswordDraft.length < 8}
+                disabled={savingPw || newPasswordDraft.length < 4}
                 className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {savingPw && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
