@@ -165,6 +165,8 @@ export function buildRagCacheKey(params: {
   userId: string;
   mode: string;
   bankId: string;
+  branchId?: string | null;
+  packageId?: string | null;
   compareBankId?: string | null;
   documentId?: string | null;
   documentIds?: string[] | null;
@@ -183,6 +185,8 @@ export function buildRagCacheKey(params: {
     params.userId,
     params.mode,
     params.bankId,
+    params.branchId || "-",
+    params.packageId || "-",
     params.compareBankId || "-",
     params.documentId || "-",
     sortedDocIds,

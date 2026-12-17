@@ -6,7 +6,11 @@ import {
   extractSinglePdfPage,
   getPdfJs,
 } from "@/lib/pdf-client";
-import type { DocumentCategory, DocumentLifecycleStatus } from "@/types/botbuddy";
+import type {
+  DocumentCategory,
+  DocumentLifecycleStatus,
+  PackageDocRole,
+} from "@/types/botbuddy";
 
 export interface PdfUploadProgress {
   stage: string;
@@ -75,6 +79,9 @@ export async function uploadAndIndexPdf(params: {
   file: File;
   userId: string;
   bankId: string;
+  branchId?: string | null;
+  packageId?: string | null;
+  docRole?: PackageDocRole | null;
   title?: string;
   documentFamily?: string;
   edition?: string;
@@ -146,6 +153,9 @@ export async function uploadAndIndexPdf(params: {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         bankId,
+        branchId: params.branchId || null,
+        packageId: params.packageId || null,
+        docRole: params.docRole || null,
         title: docTitle,
         originalFilename: file.name,
         documentFamily: params.documentFamily?.trim() || undefined,

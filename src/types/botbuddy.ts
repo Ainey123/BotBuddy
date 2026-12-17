@@ -1,5 +1,19 @@
 export type Language = "en" | "ur";
 
+export type UserRole = "super_admin" | "branch_user";
+
+export type BranchStatus = "active" | "inactive";
+
+export type PackageStatus = "active" | "archived" | "draft";
+
+export type PackageDocRole = "boq" | "manual" | "lop" | "supporting";
+
+export type DocumentSourceFormat = "pdf" | "xls" | "xlsx";
+
+export type DocumentSourceType = "pdf_page" | "excel_sheet";
+
+export type DocumentVisibilityScope = "library" | "branch";
+
 export type DocumentCategory =
   | "architectural_manual"
   | "boq"
@@ -13,6 +27,7 @@ export type DocumentCategory =
 export type DocumentLifecycleStatus = "latest" | "archived" | "draft";
 
 export type ConversationMode =
+  | "package_linked"
   | "single_bank"
   | "latest_version"
   | "single_document"
@@ -39,6 +54,12 @@ export const DOCUMENT_CATEGORIES: Array<{
     defaultType: "boq",
   },
   {
+    value: "construction_drawing",
+    labelEn: "LOP / Working Drawings",
+    labelUr: "LOP / Working Drawings",
+    defaultType: "drawing",
+  },
+  {
     value: "technical_spec",
     labelEn: "Technical Specifications",
     labelUr: "Technical Specifications",
@@ -63,12 +84,6 @@ export const DOCUMENT_CATEGORIES: Array<{
     defaultType: "specification",
   },
   {
-    value: "construction_drawing",
-    labelEn: "Construction Drawings",
-    labelUr: "Construction Drawings",
-    defaultType: "drawing",
-  },
-  {
     value: "other",
     labelEn: "Other Bank Document",
     labelUr: "Deegar Bank Document",
@@ -79,9 +94,114 @@ export const DOCUMENT_CATEGORIES: Array<{
 export interface UserProfile {
   id: string;
   email: string;
+  username: string | null;
   fullName: string;
+  role: UserRole;
+  branchId: string | null;
+  branchName: string | null;
+  branchCode: string | null;
+  bankId: string | null;
+  bankName: string | null;
+  isActive: boolean;
+  lastLoginAt: string | null;
   preferredLanguage: Language;
   preferredTheme: "light" | "dark" | "system";
+  createdAt: string;
+}
+
+export interface BranchRecord {
+  id: string;
+  bankId: string;
+  bankName: string;
+  name: string;
+  branchCode: string;
+  location: string;
+  cluster: string;
+  status: BranchStatus;
+  primaryUsername?: string | null;
+  userCount: number;
+  documentCount: number;
+  packageCount: number;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BranchUserRecord {
+  id: string;
+  email: string;
+  username: string | null;
+  fullName: string;
+  role: UserRole;
+  branchId: string | null;
+  branchName: string | null;
+  branchCode: string | null;
+  bankName: string | null;
+  isActive: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+}
+
+export interface PackageDocumentLink {
+  linkId: string;
+  packageId: string;
+  documentId: string;
+  docRole: PackageDocRole;
+  sortOrder: number;
+  notes: string | null;
+  document: DocumentRecord;
+}
+
+export interface DocumentPackageRecord {
+  id: string;
+  bankId: string;
+  bankName: string;
+  branchId: string;
+  branchName: string;
+  branchCode: string;
+  title: string;
+  description: string;
+  projectRef: string;
+  manualDocumentId: string | null;
+  manualDocumentTitle?: string | null;
+  manualDocumentEdition?: string | null;
+  manualDocumentVersion?: number | null;
+  status: PackageStatus;
+  boqCount: number;
+  lopCount: number;
+  supportingCount: number;
+  documents?: PackageDocumentLink[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorksheetRecord {
+  id: string;
+  documentId: string;
+  sheetIndex: number;
+  sheetName: string;
+  sheetType: "summary" | "boq" | "osi" | "approval" | "other";
+  rowCount: number;
+  colCount: number;
+  hasEmbeddedImages: boolean;
+  ocrNotes: string | null;
+  summaryJson: Record<string, unknown>;
+  rawMarkdown?: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  actorUserId: string | null;
+  actorUsername: string | null;
+  actorRole: string | null;
+  branchId: string | null;
+  branchName?: string | null;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  summary: string;
+  metadata: Record<string, unknown>;
+  ipAddress: string | null;
   createdAt: string;
 }
 
@@ -112,6 +232,11 @@ export interface DocumentRecord {
   userId: string;
   bankId: string;
   bankName?: string;
+  branchId?: string | null;
+  branchName?: string | null;
+  branchCode?: string | null;
+  visibilityScope?: DocumentVisibilityScope;
+  sourceFormat?: DocumentSourceFormat;
   title: string;
   originalFilename: string;
   documentFamily: string;
@@ -134,6 +259,7 @@ export interface DocumentRecord {
   visualPagesCount: number;
   chunkCount: number;
   boqItemCount?: number;
+  worksheetCount?: number;
   status: DocumentStatus;
   errorMessage: string | null;
   metadata: Record<string, unknown>;
@@ -157,6 +283,10 @@ export interface BoqItemRecord {
   edition?: string;
   pageNumber: number;
   rowIndex: number;
+  worksheetName?: string | null;
+  sheetIndex?: number | null;
+  rowType?: "item" | "section_total" | "grand_total" | "note" | "osi";
+  sourceRowNumber?: number | null;
   sectionHeading: string | null;
   itemNo: string | null;
   description: string;
@@ -165,6 +295,7 @@ export interface BoqItemRecord {
   rate: number | null;
   total: number | null;
   rawRow: string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface Citation {
@@ -176,6 +307,10 @@ export interface Citation {
   publicationDate?: string | null;
   lifecycleStatus?: DocumentLifecycleStatus;
   category?: DocumentCategory;
+  sourceFormat?: DocumentSourceFormat;
+  sourceType?: DocumentSourceType;
+  worksheetName?: string | null;
+  docRole?: PackageDocRole | null;
   bankId: string;
   bankName: string;
   pageNumber: number;
@@ -195,6 +330,13 @@ export interface Citation {
 export interface ConversationRecord {
   id: string;
   userId: string;
+  username?: string | null;
+  userFullName?: string | null;
+  branchId?: string | null;
+  branchName?: string | null;
+  branchCode?: string | null;
+  packageId?: string | null;
+  packageTitle?: string | null;
   bankId: string | null;
   bankName?: string | null;
   compareBankId: string | null;
@@ -229,6 +371,9 @@ export interface PageSearchResult {
   versionNumber?: number;
   lifecycleStatus?: DocumentLifecycleStatus;
   category?: DocumentCategory;
+  sourceFormat?: DocumentSourceFormat;
+  sourceType?: DocumentSourceType;
+  worksheetName?: string | null;
   bankId: string;
   bankName: string;
   pageNumber: number;

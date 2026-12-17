@@ -7,16 +7,17 @@ import {
   CheckCircle2,
   Download,
   FileText,
-  FileUp,
-  GitCompare,
+  FolderKanban,
   Globe,
   History,
+  KeyRound,
   LayoutDashboard,
   Loader2,
+  Lock,
+  LogOut,
   Menu,
   MessageSquare,
   Moon,
-  Plus,
   Settings,
   ShieldCheck,
   Smartphone,
@@ -24,14 +25,20 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { AdminDashboardView } from "@/components/AdminDashboardView";
 import { AssistantView } from "@/components/AssistantView";
 import { BanksView } from "@/components/BanksView";
+import { DocumentDetailsModal } from "@/components/DocumentDetailsModal";
 import { DocumentsView } from "@/components/DocumentsView";
+import { LoginView } from "@/components/LoginView";
+import { PackagesView } from "@/components/PackagesView";
 import { PdfViewerModal } from "@/components/PdfViewerModal";
 import { UI_COPY } from "@/lib/i18n";
 import type {
   BankRecord,
+  BranchRecord,
   ConversationRecord,
+  DocumentPackageRecord,
   DocumentRecord,
   Language,
   MessageRecord,
@@ -39,7 +46,8 @@ import type {
 } from "@/types/botbuddy";
 
 type NavSection =
-  | "dashboard"
+  | "admin"
+  | "packages"
   | "banks"
   | "documents"
   | "assistant"
@@ -54,7 +62,6 @@ interface BeforeInstallPromptEvent extends Event {
 export function BotBuddyApp() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [isOwner, setIsOwner] = useState(false);
   const [language, setLanguage] = useState<Language>("en");
   const [theme, setTheme] = useState<"light" | "dark" | "system">("dark");
 
@@ -62,17 +69,16 @@ export function BotBuddyApp() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [banks, setBanks] = useState<BankRecord[]>([]);
+  const [branches, setBranches] = useState<BranchRecord[]>([]);
+  const [packages, setPackages] = useState<DocumentPackageRecord[]>([]);
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
-  const [dashboardStats, setDashboardStats] = useState({
-    totalBanks: 0,
-    totalDocuments: 0,
-    indexedPages: 0,
-    totalConversations: 0,
-  });
 
   const [activeBankId, setActiveBankId] = useState<string>("");
   const [uploadTargetBankId, setUploadTargetBankId] = useState<string | null>(null);
+  const [targetBranchId, setTargetBranchId] = useState<string | null>(null);
+  const [targetPackageId, setTargetPackageId] = useState<string | null>(null);
+
   const [activeConversation, setActiveConversation] =
     useState<ConversationRecord | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
@@ -84,18 +90,30 @@ export function BotBuddyApp() {
     page?: number;
   } | null>(null);
 
+  const [detailsDoc, setDetailsDoc] = useState<{
+    id: string;
+    sheet?: number;
+  } | null>(null);
+
   // Settings state
   const [settingsName, setSettingsName] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
-  const [ownerKeyDraft, setOwnerKeyDraft] = useState("");
-  const [ownerKeyBusy, setOwnerKeyBusy] = useState(false);
-  const [ownerKeyFeedback, setOwnerKeyFeedback] = useState<string | null>(null);
+
+  // Super Admin password change state
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwFeedback, setPwFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
+    null
+  );
 
   // PWA install prompt
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(
     null
   );
+
+  const isSuperAdmin = user?.role === "super_admin";
 
   // Apply theme to <html>
   useEffect(() => {
@@ -125,41 +143,91 @@ export function BotBuddyApp() {
     return () => window.removeEventListener("beforeinstallprompt", handler);
   }, []);
 
-  const refreshWorkspace = useCallback(async () => {
-    const res = await fetch("/api/workspace");
-    if (!res.ok) return;
-    const data = await res.json();
-    setIsOwner(Boolean(data.isOwner));
-    if (data.user) {
-      const u = data.user as UserProfile;
+  const applyWorkspacePayload = useCallback(
+    (
+      data: {
+        user?: UserProfile | null;
+        banks?: BankRecord[];
+        branches?: BranchRecord[];
+        packages?: DocumentPackageRecord[];
+        documents?: DocumentRecord[];
+        conversations?: ConversationRecord[];
+      },
+      resetNavOnLogin: boolean
+    ) => {
+      if (!data.user) {
+        setUser(null);
+        return;
+      }
+      const u = data.user;
       setUser(u);
       setSettingsName(u.fullName);
-    }
-    if (data.stats) setDashboardStats(data.stats);
-    const bankList = (data.banks || []) as BankRecord[];
-    setBanks(bankList);
-    setActiveBankId((prev) =>
-      prev && bankList.some((x) => x.id === prev) ? prev : bankList[0]?.id || ""
-    );
-    setDocuments(data.documents || []);
-    setConversations(data.conversations || []);
-  }, []);
+      setLanguage(u.preferredLanguage === "ur" ? "ur" : "en");
+      setTheme(u.preferredTheme || "dark");
 
-  // Single-request parallel workspace bootstrap (replaces 5 separate startup requests!)
+      const bankList = data.banks || [];
+      setBanks(bankList);
+      setActiveBankId((prev) =>
+        u.role === "branch_user" && u.bankId
+          ? u.bankId
+          : prev && bankList.some((x) => x.id === prev)
+          ? prev
+          : bankList[0]?.id || ""
+      );
+      setBranches(data.branches || []);
+      setPackages(data.packages || []);
+      setDocuments(data.documents || []);
+      setConversations(data.conversations || []);
+
+      if (resetNavOnLogin) {
+        setActiveNav(u.role === "super_admin" ? "admin" : "assistant");
+        setActiveConversation(null);
+        setMessages([]);
+        setTargetBranchId(null);
+        setTargetPackageId(null);
+      }
+    },
+    []
+  );
+
+  const refreshWorkspace = useCallback(async () => {
+    const res = await fetch("/api/workspace");
+    if (res.status === 401) {
+      setUser(null);
+      return;
+    }
+    if (!res.ok) return;
+    const data = await res.json();
+    applyWorkspacePayload(data, false);
+  }, [applyWorkspacePayload]);
+
+  const handleAuthenticated = useCallback(async () => {
+    setBooting(true);
+    try {
+      const res = await fetch("/api/workspace");
+      if (res.ok) {
+        const data = await res.json();
+        applyWorkspacePayload(data, true);
+      }
+    } finally {
+      setBooting(false);
+    }
+  }, [applyWorkspacePayload]);
+
+  // Bootstrap workspace on load; 401 cleanly renders LoginView
   useEffect(() => {
     let active = true;
     fetch("/api/workspace")
-      .then((r) => r.json())
+      .then(async (r) => {
+        if (!r.ok) return null;
+        return r.json();
+      })
       .then((data) => {
         if (!active) return;
-        setIsOwner(Boolean(data.isOwner));
-        if (data.user) {
-          const u = data.user as UserProfile;
-          setUser(u);
-          setLanguage(u.preferredLanguage);
-          setTheme(u.preferredTheme || "dark");
-          setSettingsName(u.fullName);
+        if (data?.user) {
+          applyWorkspacePayload(data, true);
         } else {
+          setUser(null);
           try {
             const savedLang = localStorage.getItem("botbuddy_lang");
             if (savedLang === "en" || savedLang === "ur") setLanguage(savedLang);
@@ -175,33 +243,36 @@ export function BotBuddyApp() {
             // Ignore storage errors
           }
         }
-        if (data.stats) setDashboardStats(data.stats);
-        const bankList = (data.banks || []) as BankRecord[];
-        setBanks(bankList);
-        setActiveBankId((prev) =>
-          prev && bankList.some((x) => x.id === prev) ? prev : bankList[0]?.id || ""
-        );
-        setDocuments(data.documents || []);
-        setConversations(data.conversations || []);
       })
-      .catch(() => {})
+      .catch(() => {
+        if (active) setUser(null);
+      })
       .finally(() => {
         if (active) setBooting(false);
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [applyWorkspacePayload]);
+
+  const handleSignOut = async () => {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    setUser(null);
+    setBanks([]);
+    setBranches([]);
+    setPackages([]);
+    setDocuments([]);
+    setConversations([]);
+    setActiveConversation(null);
+    setMessages([]);
+    setMobileMenuOpen(false);
+  };
 
   const handleConversationActivity = useCallback((conv: ConversationRecord) => {
     setConversations((prev) => {
       const rest = prev.filter((c) => c.id !== conv.id);
       return [conv, ...rest];
     });
-    setDashboardStats((prev) => ({
-      ...prev,
-      totalConversations: Math.max(prev.totalConversations, 1),
-    }));
   }, []);
 
   const handleLanguageChange = async (nextLang: Language) => {
@@ -240,6 +311,9 @@ export function BotBuddyApp() {
       if (data.conversation?.bankId) {
         setActiveBankId(data.conversation.bankId);
       }
+      if (data.conversation?.packageId) {
+        setTargetPackageId(data.conversation.packageId);
+      }
       setActiveNav("assistant");
     }
   }
@@ -262,7 +336,7 @@ export function BotBuddyApp() {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          fullName: settingsName.trim(),
+          ...(isSuperAdmin ? { fullName: settingsName.trim() } : {}),
           preferredLanguage: language,
           preferredTheme: theme,
         }),
@@ -278,7 +352,31 @@ export function BotBuddyApp() {
     }
   }
 
-  if (booting || !user) {
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!currentPassword || newPassword.length < 8 || pwBusy) return;
+    setPwBusy(true);
+    setPwFeedback(null);
+    try {
+      const res = await fetch("/api/auth/me", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPwFeedback({ kind: "err", text: data.error || "Password update failed." });
+      } else {
+        setCurrentPassword("");
+        setNewPassword("");
+        setPwFeedback({ kind: "ok", text: "Super Admin password updated successfully." });
+      }
+    } finally {
+      setPwBusy(false);
+    }
+  }
+
+  if (booting) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-[var(--bg-primary)] text-[var(--text-primary)]">
         <div className="h-12 w-12 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-800 flex items-center justify-center shadow-xl">
@@ -289,20 +387,65 @@ export function BotBuddyApp() {
     );
   }
 
+  if (!user) {
+    return (
+      <LoginView
+        language={language}
+        theme={theme}
+        onLanguageChange={handleLanguageChange}
+        onThemeChange={handleThemeChange}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
   const t = UI_COPY[language];
+  const branchLabel =
+    user.role === "branch_user"
+      ? [user.bankName, user.branchName, user.branchCode ? `(${user.branchCode})` : ""]
+          .filter(Boolean)
+          .join(" · ")
+      : null;
 
   const navItems: Array<{
     id: NavSection;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
-  }> = [
-    { id: "assistant", label: t.nav.assistant, icon: MessageSquare },
-    { id: "documents", label: t.nav.documents, icon: FileText },
-    { id: "banks", label: t.nav.banks, icon: Building2 },
-    { id: "dashboard", label: t.nav.dashboard, icon: LayoutDashboard },
-    { id: "history", label: t.nav.history, icon: History },
-    { id: "settings", label: t.nav.settings, icon: Settings },
-  ];
+  }> = isSuperAdmin
+    ? [
+        { id: "admin", label: t.nav.admin, icon: LayoutDashboard },
+        { id: "packages", label: t.nav.packages, icon: FolderKanban },
+        { id: "assistant", label: t.nav.assistant, icon: MessageSquare },
+        { id: "documents", label: t.nav.documents, icon: FileText },
+        { id: "banks", label: t.nav.banks, icon: Building2 },
+        { id: "history", label: t.nav.history, icon: History },
+        { id: "settings", label: t.nav.settings, icon: Settings },
+      ]
+    : [
+        { id: "assistant", label: t.nav.assistant, icon: MessageSquare },
+        { id: "packages", label: t.nav.packages, icon: FolderKanban },
+        { id: "documents", label: t.nav.documents, icon: FileText },
+        { id: "history", label: t.nav.history, icon: History },
+        { id: "settings", label: t.nav.settings, icon: Settings },
+      ];
+
+  const mobileBottomNav: Array<
+    [NavSection, React.ComponentType<{ className?: string }>, string]
+  > = isSuperAdmin
+    ? [
+        ["admin", LayoutDashboard, "Admin"],
+        ["packages", FolderKanban, t.nav.packages],
+        ["assistant", MessageSquare, t.nav.assistant],
+        ["documents", FileText, "Docs"],
+        ["history", History, t.nav.history],
+      ]
+    : [
+        ["assistant", MessageSquare, t.nav.assistant],
+        ["packages", FolderKanban, t.nav.packages],
+        ["documents", FileText, "Docs"],
+        ["history", History, t.nav.history],
+        ["settings", Settings, t.nav.settings],
+      ];
 
   return (
     <div className="min-h-screen flex bg-[var(--bg-primary)] text-[var(--text-primary)] overflow-x-hidden">
@@ -317,7 +460,7 @@ export function BotBuddyApp() {
               {t.appName}
             </div>
             <div className="text-[11px] text-[var(--text-secondary)] truncate mt-0.5">
-              {t.tagline}
+              {isSuperAdmin ? "Super Admin Portal" : user.branchCode || "Branch Portal"}
             </div>
           </div>
         </div>
@@ -330,7 +473,11 @@ export function BotBuddyApp() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveNav(item.id)}
+                onClick={() => {
+                  if (item.id === "documents") setTargetBranchId(null);
+                  if (item.id === "packages") setTargetBranchId(null);
+                  setActiveNav(item.id);
+                }}
                 className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer ${
                   active
                     ? "bg-teal-600 text-white shadow-md shadow-teal-900/20"
@@ -344,8 +491,8 @@ export function BotBuddyApp() {
           })}
         </nav>
 
-        {/* Sidebar Footer: Language, Theme, Account */}
-        <div className="p-3.5 border-t border-[var(--border-subtle)] space-y-3">
+        {/* Sidebar Footer */}
+        <div className="p-3.5 border-t border-[var(--border-subtle)] space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="inline-flex flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[11px]">
               <button
@@ -369,26 +516,36 @@ export function BotBuddyApp() {
             </div>
             <button
               type="button"
-              onClick={() =>
-                handleThemeChange(theme === "light" ? "dark" : "light")
-              }
+              onClick={() => handleThemeChange(theme === "light" ? "dark" : "light")}
               className="p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 cursor-pointer"
               aria-label="Toggle theme"
             >
-              {theme === "light" ? (
-                <Moon className="h-3.5 w-3.5" />
-              ) : (
-                <Sun className="h-3.5 w-3.5" />
-              )}
+              {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
             </button>
           </div>
 
-          <div className="flex items-center gap-2 rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-            <ShieldCheck className={`h-4 w-4 shrink-0 ${isOwner ? "text-emerald-500" : "text-teal-500"}`} />
-            <span className="truncate font-medium">
-              {isOwner ? "Owner Ingestion Mode" : "Public Read-Only Library"}
-            </span>
+          <div className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs space-y-0.5">
+            <div className="flex items-center gap-1.5 font-semibold truncate">
+              {isSuperAdmin ? (
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+              ) : (
+                <Lock className="h-3.5 w-3.5 text-teal-500 shrink-0" />
+              )}
+              <span className="truncate">{user.username || user.fullName}</span>
+            </div>
+            <div className="text-[10px] text-[var(--text-secondary)] truncate">
+              {isSuperAdmin ? "Super Admin (Full Access)" : branchLabel || "Branch Read-Only"}
+            </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/50 hover:text-red-500 text-xs font-semibold text-[var(--text-secondary)] transition cursor-pointer"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            {t.auth.signOut}
+          </button>
         </div>
       </aside>
 
@@ -409,9 +566,14 @@ export function BotBuddyApp() {
               <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-teal-600 to-emerald-800 flex items-center justify-center shrink-0">
                 <Bot className="h-4 w-4 text-white" />
               </div>
-              <span className="font-extrabold text-sm tracking-tight truncate">
-                {t.appName}
-              </span>
+              <div className="min-w-0">
+                <span className="font-extrabold text-sm tracking-tight truncate block leading-none">
+                  {t.appName}
+                </span>
+                <span className="text-[10px] text-[var(--text-secondary)] truncate block">
+                  {isSuperAdmin ? "Super Admin" : user.branchCode || "Branch"}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -426,17 +588,11 @@ export function BotBuddyApp() {
             </button>
             <button
               type="button"
-              onClick={() =>
-                handleThemeChange(theme === "light" ? "dark" : "light")
-              }
+              onClick={() => handleThemeChange(theme === "light" ? "dark" : "light")}
               className="p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
               aria-label="Toggle theme"
             >
-              {theme === "light" ? (
-                <Moon className="h-3.5 w-3.5" />
-              ) : (
-                <Sun className="h-3.5 w-3.5" />
-              )}
+              {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
             </button>
           </div>
         </header>
@@ -450,14 +606,14 @@ export function BotBuddyApp() {
             />
             <div className="relative z-10 w-72 max-w-[85vw] bg-[var(--bg-surface)] h-full flex flex-col border-r border-[var(--border-subtle)] shadow-2xl">
               <div className="p-4 border-b border-[var(--border-subtle)] flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-800 flex items-center justify-center">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-teal-600 to-emerald-800 flex items-center justify-center shrink-0">
                     <Bot className="h-5 w-5 text-white" />
                   </div>
-                  <div>
-                    <div className="font-bold text-sm">{t.appName}</div>
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      {user.fullName}
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm truncate">{user.fullName}</div>
+                    <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                      {isSuperAdmin ? "Super Admin" : branchLabel || "Branch User"}
                     </div>
                   </div>
                 </div>
@@ -493,224 +649,68 @@ export function BotBuddyApp() {
                   );
                 })}
               </nav>
+              <div className="p-3 border-t border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold"
+                >
+                  <LogOut className="h-4 w-4" />
+                  {t.auth.signOut}
+                </button>
+              </div>
             </div>
           </div>
         )}
 
         {/* Active Page Content */}
         <main className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 pb-24 lg:pb-8">
-          {activeNav === "dashboard" && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-end justify-between gap-3">
-                <div>
-                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
-                    {t.dashboard.title}
-                  </h1>
-                  <p className="text-sm text-[var(--text-secondary)] mt-1">
-                    {t.dashboard.subtitle}
-                  </p>
-                </div>
-                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-teal-500/15 border border-teal-500/25 text-teal-600 dark:text-teal-300 text-xs font-semibold">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  Neon pgvector · Private Storage
-                </span>
-              </div>
-
-              {/* KPI Cards */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-                {[
-                  {
-                    label: t.dashboard.totalBanks,
-                    value: dashboardStats.totalBanks,
-                    icon: Building2,
-                  },
-                  {
-                    label: t.dashboard.totalDocuments,
-                    value: dashboardStats.totalDocuments,
-                    icon: FileText,
-                  },
-                  {
-                    label: t.dashboard.indexedPages,
-                    value: dashboardStats.indexedPages,
-                    icon: CheckCircle2,
-                  },
-                  {
-                    label: t.dashboard.conversations,
-                    value: dashboardStats.totalConversations,
-                    icon: MessageSquare,
-                  },
-                ].map((kpi) => {
-                  const Icon = kpi.icon;
-                  return (
-                    <div
-                      key={kpi.label}
-                      className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 shadow-sm"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-[var(--text-secondary)]">
-                          {kpi.label}
-                        </span>
-                        <Icon className="h-4 w-4 text-teal-500" />
-                      </div>
-                      <div className="text-2xl sm:text-3xl font-extrabold mt-2 tracking-tight">
-                        {kpi.value}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Quick Actions */}
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-                  {t.dashboard.quickActions}
-                </div>
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav("banks")}
-                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 p-3.5 text-left transition cursor-pointer"
-                  >
-                    {isOwner ? (
-                      <Plus className="h-5 w-5 text-teal-500 mb-2" />
-                    ) : (
-                      <Building2 className="h-5 w-5 text-teal-500 mb-2" />
-                    )}
-                    <div className="text-xs sm:text-sm font-semibold">
-                      {isOwner ? t.dashboard.addBank : t.nav.banks}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav("documents")}
-                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 p-3.5 text-left transition cursor-pointer"
-                  >
-                    {isOwner ? (
-                      <FileUp className="h-5 w-5 text-teal-500 mb-2" />
-                    ) : (
-                      <FileText className="h-5 w-5 text-teal-500 mb-2" />
-                    )}
-                    <div className="text-xs sm:text-sm font-semibold">
-                      {isOwner ? t.dashboard.uploadPdf : t.documents.title}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav("assistant")}
-                    className="rounded-xl bg-gradient-to-br from-teal-600 to-emerald-700 text-white p-3.5 text-left shadow-md cursor-pointer transition hover:opacity-95"
-                  >
-                    <MessageSquare className="h-5 w-5 mb-2" />
-                    <div className="text-xs sm:text-sm font-semibold">
-                      {t.dashboard.startChat}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav("assistant")}
-                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 p-3.5 text-left transition cursor-pointer"
-                  >
-                    <GitCompare className="h-5 w-5 text-amber-500 mb-2" />
-                    <div className="text-xs sm:text-sm font-semibold">
-                      {t.dashboard.compareManuals}
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Recent Documents */}
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-bold text-sm sm:text-base">
-                    {t.dashboard.recentDocuments}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav("documents")}
-                    className="text-xs font-semibold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
-                  >
-                    View all
-                  </button>
-                </div>
-
-                {documents.length === 0 ? (
-                  <p className="text-xs text-[var(--text-secondary)] py-4">
-                    {t.dashboard.noDocsYet}
-                  </p>
-                ) : (
-                  <div className="divide-y divide-[var(--border-subtle)]">
-                    {documents.slice(0, 6).map((doc) => (
-                      <div
-                        key={doc.id}
-                        className="py-3 flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-semibold text-sm truncate">
-                              {doc.title}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300">
-                              {doc.bankName}
-                            </span>
-                            <span
-                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                                doc.lifecycleStatus === "latest"
-                                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                                  : "bg-slate-500/15 text-slate-500 dark:text-slate-300"
-                              }`}
-                            >
-                              {doc.lifecycleStatus}
-                            </span>
-                            <span className="text-[11px] text-[var(--text-secondary)]">
-                              v{doc.versionNumber} · {doc.edition}
-                            </span>
-                          </div>
-                          <div className="text-xs text-[var(--text-secondary)] mt-0.5 font-mono">
-                            {doc.processedPages}/{doc.pageCount} pages · {doc.ocrPagesCount}{" "}
-                            Vision/OCR
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setViewerDoc({
-                                id: doc.id,
-                                title: doc.title,
-                                bankName: doc.bankName,
-                                page: 1,
-                              })
-                            }
-                            className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs font-semibold hover:border-teal-500/50 cursor-pointer"
-                          >
-                            PDF
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveBankId(doc.bankId);
-                              setActiveConversation(null);
-                              setMessages([]);
-                              setActiveNav("assistant");
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-semibold cursor-pointer"
-                          >
-                            Ask AI
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
+          {activeNav === "admin" && isSuperAdmin && (
+            <AdminDashboardView
+              banks={banks}
+              language={language}
+              onRefreshWorkspace={refreshWorkspace}
+              onOpenBranchPackages={(branchId) => {
+                setTargetBranchId(branchId);
+                setActiveNav("packages");
+              }}
+              onOpenBranchDocuments={(branchId) => {
+                setTargetBranchId(branchId);
+                setActiveNav("documents");
+              }}
+              onInspectConversation={handleOpenConversation}
+            />
           )}
 
-          {activeNav === "banks" && (
+          {activeNav === "packages" && (
+            <PackagesView
+              key={`pkgs-${targetBranchId || "all"}`}
+              user={user}
+              isSuperAdmin={isSuperAdmin}
+              banks={banks}
+              branches={branches}
+              documents={documents}
+              packages={packages}
+              language={language}
+              initialBranchId={targetBranchId}
+              onRefreshWorkspace={refreshWorkspace}
+              onAskAboutPackage={(pkg) => {
+                setActiveBankId(pkg.bankId);
+                setTargetPackageId(pkg.id);
+                setActiveConversation(null);
+                setMessages([]);
+                setActiveNav("assistant");
+              }}
+              onOpenViewer={(doc) => setViewerDoc(doc)}
+              onOpenDetails={(id, sheet) => setDetailsDoc({ id, sheet })}
+            />
+          )}
+
+          {activeNav === "banks" && isSuperAdmin && (
             <BanksView
               banks={banks}
               language={language}
-              isOwner={isOwner}
+              isOwner={isSuperAdmin}
               onRefresh={refreshWorkspace}
               onOpenAssistantForBank={(bankId) => {
                 setActiveBankId(bankId);
@@ -727,29 +727,32 @@ export function BotBuddyApp() {
 
           {activeNav === "documents" && (
             <DocumentsView
+              key={`docs-${targetBranchId || "all"}-${uploadTargetBankId || "all"}`}
               user={user}
               banks={banks}
+              branches={branches}
               documents={documents}
               language={language}
-              isOwner={isOwner}
+              isOwner={isSuperAdmin}
               initialBankId={uploadTargetBankId}
+              initialBranchId={targetBranchId}
               onRefresh={refreshWorkspace}
-              onOwnerChanged={async (unlocked) => {
-                setIsOwner(unlocked);
-                await refreshWorkspace();
-              }}
               onOpenViewer={(doc) => setViewerDoc(doc)}
             />
           )}
 
           {activeNav === "assistant" && (
             <AssistantView
-              key={activeConversation?.id || "new-chat"}
+              key={`${activeConversation?.id || "new-chat"}-${targetPackageId || "nopkg"}`}
               userId={user.id}
+              userRole={user.role}
+              branchLabel={branchLabel}
               banks={banks}
+              packages={packages}
+              initialPackageId={targetPackageId}
               documents={documents}
               language={language}
-              isOwner={isOwner}
+              isOwner={isSuperAdmin}
               onLanguageChange={handleLanguageChange}
               activeBankId={activeBankId}
               onActiveBankChange={setActiveBankId}
@@ -760,6 +763,7 @@ export function BotBuddyApp() {
               onConversationActivity={handleConversationActivity}
               onRefreshWorkspace={refreshWorkspace}
               onOpenViewer={(doc) => setViewerDoc(doc)}
+              onOpenDetails={(id, sheet) => setDetailsDoc({ id, sheet })}
             />
           )}
 
@@ -790,6 +794,11 @@ export function BotBuddyApp() {
                           <span className="font-semibold text-sm truncate">
                             {conv.title}
                           </span>
+                          {conv.packageTitle && (
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                              {conv.packageTitle}
+                            </span>
+                          )}
                           {conv.bankName && (
                             <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300">
                               {conv.bankName}
@@ -906,24 +915,39 @@ export function BotBuddyApp() {
                   </div>
                 </div>
 
-                <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
+                <div className="space-y-2.5 pt-2 border-t border-[var(--border-subtle)]">
                   <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
                     {t.settings.accountLabel}
                   </div>
-                  <div>
-                    <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                      {t.auth.fullName}
-                    </label>
-                    <input
-                      type="text"
-                      value={settingsName}
-                      onChange={(e) => setSettingsName(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
-                    />
+                  <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 text-xs space-y-1">
+                    <div>
+                      Username: <strong className="font-mono">{user.username || user.email}</strong>
+                    </div>
+                    <div>
+                      Role:{" "}
+                      <strong>
+                        {isSuperAdmin ? "Super Admin (Full Control)" : "Branch User (Read-Only)"}
+                      </strong>
+                    </div>
+                    {branchLabel && (
+                      <div>
+                        Assigned Branch: <strong>{branchLabel}</strong>
+                      </div>
+                    )}
                   </div>
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Email: <span className="font-mono">{user.email}</span>
-                  </div>
+                  {isSuperAdmin && (
+                    <div>
+                      <label className="block text-xs text-[var(--text-secondary)] mb-1">
+                        {t.auth.fullName}
+                      </label>
+                      <input
+                        type="text"
+                        value={settingsName}
+                        onChange={(e) => setSettingsName(e.target.value)}
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-teal-500"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between pt-2">
@@ -944,6 +968,58 @@ export function BotBuddyApp() {
                   </button>
                 </div>
               </form>
+
+              {/* Super Admin Password Change */}
+              {isSuperAdmin && (
+                <form
+                  onSubmit={handleChangePassword}
+                  className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
+                >
+                  <div className="flex items-center gap-2 font-semibold text-sm">
+                    <KeyRound className="h-4 w-4 text-teal-500" />
+                    Change Super Admin Password
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <input
+                      type="password"
+                      required
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      placeholder="Current password"
+                      autoComplete="current-password"
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 outline-none focus:border-teal-500"
+                    />
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="New password (min 8 chars)"
+                      autoComplete="new-password"
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 outline-none focus:border-teal-500"
+                    />
+                  </div>
+                  {pwFeedback && (
+                    <p
+                      className={`text-xs ${
+                        pwFeedback.kind === "ok" ? "text-emerald-500" : "text-red-500"
+                      }`}
+                    >
+                      {pwFeedback.text}
+                    </p>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={pwBusy || !currentPassword || newPassword.length < 8}
+                      className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {pwBusy ? "Updating..." : "Update Password"}
+                    </button>
+                  </div>
+                </form>
+              )}
 
               {/* PWA Install Box */}
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 flex flex-wrap items-center justify-between gap-4">
@@ -971,97 +1047,15 @@ export function BotBuddyApp() {
                 )}
               </div>
 
-              {/* Owner-Only Document Ingestion Access */}
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="font-semibold text-sm">{t.documents.ownerAccessToggle}</div>
-                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      {isOwner
-                        ? "Owner ingestion is unlocked in this browser (HttpOnly signed session). You can upload new manual editions, BOQs, and archive versions."
-                        : "Public visitors have read-only access to approved bank manuals and BOQs. Enter OWNER_INGEST_KEY to unlock document ingestion."}
-                    </p>
-                  </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
-                      isOwner
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
-                        : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {isOwner ? t.documents.ownerActiveBadge : "Read-Only Mode"}
-                  </span>
-                </div>
-
-                {isOwner ? (
-                  <button
-                    type="button"
-                    disabled={ownerKeyBusy}
-                    onClick={async () => {
-                      setOwnerKeyBusy(true);
-                      setOwnerKeyFeedback(null);
-                      try {
-                        await fetch("/api/owner/session", { method: "DELETE" });
-                        setIsOwner(false);
-                        await refreshWorkspace();
-                        setOwnerKeyFeedback("Owner mode locked. Workspace returned to read-only.");
-                      } finally {
-                        setOwnerKeyBusy(false);
-                      }
-                    }}
-                    className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-amber-500/50 text-xs font-semibold cursor-pointer"
-                  >
-                    {t.documents.lockOwnerBtn}
-                  </button>
-                ) : (
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      if (!ownerKeyDraft.trim()) return;
-                      setOwnerKeyBusy(true);
-                      setOwnerKeyFeedback(null);
-                      try {
-                        const res = await fetch("/api/owner/session", {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({ ownerKey: ownerKeyDraft.trim() }),
-                        });
-                        const data = await res.json();
-                        if (!res.ok) {
-                          setOwnerKeyFeedback(data.error || "Invalid owner key.");
-                        } else {
-                          setOwnerKeyDraft("");
-                          setIsOwner(true);
-                          await refreshWorkspace();
-                          setOwnerKeyFeedback("Owner ingestion unlocked!");
-                        }
-                      } finally {
-                        setOwnerKeyBusy(false);
-                      }
-                    }}
-                    className="flex flex-col sm:flex-row gap-2"
-                  >
-                    <input
-                      type="password"
-                      value={ownerKeyDraft}
-                      onChange={(e) => setOwnerKeyDraft(e.target.value)}
-                      placeholder={t.documents.ownerKeyPlaceholder}
-                      autoComplete="off"
-                      className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-mono outline-none focus:border-teal-500"
-                    />
-                    <button
-                      type="submit"
-                      disabled={ownerKeyBusy || !ownerKeyDraft.trim()}
-                      className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
-                    >
-                      {ownerKeyBusy ? "Verifying..." : t.documents.unlockOwnerBtn}
-                    </button>
-                  </form>
-                )}
-
-                {ownerKeyFeedback && (
-                  <p className="text-xs text-[var(--text-secondary)]">{ownerKeyFeedback}</p>
-                )}
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="px-4 py-2.5 rounded-xl border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <LogOut className="h-4 w-4" />
+                  {t.auth.signOut}
+                </button>
               </div>
             </div>
           )}
@@ -1069,15 +1063,7 @@ export function BotBuddyApp() {
 
         {/* Mobile Bottom Navigation */}
         <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur px-1 py-1.5 grid grid-cols-5 gap-1">
-          {(
-            [
-              ["assistant", MessageSquare, t.nav.assistant],
-              ["documents", FileText, t.nav.documents],
-              ["banks", Building2, t.nav.banks],
-              ["dashboard", LayoutDashboard, t.nav.dashboard],
-              ["history", History, t.nav.history],
-            ] as Array<[NavSection, React.ComponentType<{ className?: string }>, string]>
-          ).map(([id, Icon, label]) => {
+          {mobileBottomNav.map(([id, Icon, label]) => {
             const active = activeNav === id;
             return (
               <button
@@ -1106,6 +1092,17 @@ export function BotBuddyApp() {
           language={language}
           onClose={() => setViewerDoc(null)}
           onVisionUpdated={refreshWorkspace}
+        />
+      )}
+
+      {/* Excel Worksheet & Document Details Modal */}
+      {detailsDoc && (
+        <DocumentDetailsModal
+          documentId={detailsDoc.id}
+          initialSheet={detailsDoc.sheet ?? null}
+          language={language}
+          onClose={() => setDetailsDoc(null)}
+          onOpenViewer={(doc) => setViewerDoc(doc)}
         />
       )}
     </div>

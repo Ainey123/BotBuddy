@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  getAccessibleDocumentIdsSet,
+  resolvePackageScopeForUser,
+  type ResolvedPackageScope,
+} from "@/lib/access-control";
 import { requireAuth } from "@/lib/auth";
 import {
   buildRagCacheKey,
@@ -21,7 +26,8 @@ export const maxDuration = 60;
 
 const chatSchema = z.object({
   conversationId: z.string().uuid().optional().nullable(),
-  bankId: z.string().uuid(),
+  bankId: z.string().uuid().optional().nullable(),
+  packageId: z.string().uuid().optional().nullable(),
   compareBankId: z.string().uuid().optional().nullable(),
   documentId: z.string().uuid().optional().nullable(),
   documentIds: z.array(z.string().uuid()).max(20).optional().nullable(),
@@ -29,6 +35,7 @@ const chatSchema = z.object({
   categoryFilter: z.string().max(40).optional().nullable(),
   mode: z
     .enum([
+      "package_linked",
       "single_bank",
       "latest_version",
       "single_document",
@@ -60,7 +67,7 @@ function formatSseEvent(payload: unknown): Uint8Array {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
 
   const rl = checkRateLimit(`chat:${auth.user.id}`, 80, 10 * 60_000);
@@ -83,11 +90,68 @@ export async function POST(req: NextRequest) {
 
     const data = parsed.data;
     const wantsStream =
-      data.stream ||
-      (req.headers.get("accept") || "").includes("text/event-stream");
+      data.stream || (req.headers.get("accept") || "").includes("text/event-stream");
 
+    // STRICT SERVER-SIDE BRANCH ISOLATION (never trust browser-sent branchId/bankId/docIds!)
+    if (!auth.isSuperAdmin && data.mode === "compare_banks") {
+      return NextResponse.json(
+        { error: "Cross-bank comparison is only available to Super Admin." },
+        { status: 403 }
+      );
+    }
+
+    let packageScope: ResolvedPackageScope | null = null;
+    if (data.mode === "package_linked" || data.packageId) {
+      if (data.packageId) {
+        packageScope = await resolvePackageScopeForUser(
+          auth.user,
+          auth.orgOwnerId,
+          data.packageId
+        );
+        if (!packageScope) {
+          return NextResponse.json(
+            { error: "Selected document package was not found or is not accessible to your branch." },
+            { status: 404 }
+          );
+        }
+      } else if (data.mode === "package_linked" && !auth.isSuperAdmin && auth.user.branchId) {
+        // Default to latest active package for this authenticated branch
+        const latestPkg = await query<{ id: string }>(
+          `SELECT id FROM botbuddy_document_packages
+           WHERE user_id = $1 AND branch_id = $2 AND status = 'active'
+           ORDER BY updated_at DESC LIMIT 1`,
+          [auth.orgOwnerId, auth.user.branchId]
+        );
+        if (latestPkg.rows.length > 0) {
+          packageScope = await resolvePackageScopeForUser(
+            auth.user,
+            auth.orgOwnerId,
+            latestPkg.rows[0].id
+          );
+        }
+      }
+      if (data.mode === "package_linked" && !packageScope) {
+        return NextResponse.json(
+          { error: "No active document package is assigned to this branch yet." },
+          { status: 404 }
+        );
+      }
+    }
+
+    const resolvedBankId = auth.isSuperAdmin
+      ? packageScope?.bankId || data.bankId || null
+      : auth.user.bankId || null;
+
+    if (!resolvedBankId) {
+      return NextResponse.json(
+        { error: "A valid bank or branch package is required." },
+        { status: auth.isSuperAdmin ? 400 : 403 }
+      );
+    }
+
+    const resolvedCompareBankId = auth.isSuperAdmin ? data.compareBankId || null : null;
     if (data.mode === "compare_banks") {
-      if (!data.compareBankId || data.compareBankId === data.bankId) {
+      if (!resolvedCompareBankId || resolvedCompareBankId === resolvedBankId) {
         return NextResponse.json(
           { error: "Please select a second bank for cross-bank comparison." },
           { status: 400 }
@@ -95,19 +159,43 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const bankIdsToScope =
-      data.mode === "compare_banks" && data.compareBankId
-        ? [data.bankId, data.compareBankId]
-        : [data.bankId];
+    // IDOR Guard: if a branch user explicitly passes ANY documentId / documentIds / compareDocumentId,
+    // verify EVERY SINGLE ONE is inside their authenticated branch's accessible document set!
+    const primaryIds =
+      data.documentIds && data.documentIds.length > 0
+        ? Array.from(new Set(data.documentIds))
+        : data.documentId
+        ? [data.documentId]
+        : [];
+    const requestedDocIds = Array.from(
+      new Set([...primaryIds, data.compareDocumentId].filter((x): x is string => Boolean(x)))
+    );
 
-    // Execute Bank validation + Scope version + Optional Conversation/History lookup ALL IN PARALLEL!
-    const [banksRes, scopeVersion, existingConvAndHist] = await Promise.all([
+    if (!auth.isSuperAdmin && requestedDocIds.length > 0) {
+      const accessibleSet = await getAccessibleDocumentIdsSet(auth.user, auth.orgOwnerId);
+      for (const reqDocId of requestedDocIds) {
+        if (!accessibleSet.has(reqDocId)) {
+          return NextResponse.json(
+            { error: "Forbidden: requested document is outside your branch's authorized workspace." },
+            { status: 403 }
+          );
+        }
+      }
+    }
+
+    const bankIdsToScope =
+      data.mode === "compare_banks" && resolvedCompareBankId
+        ? [resolvedBankId, resolvedCompareBankId]
+        : [resolvedBankId];
+
+    // Bank validation + Scope version + Optional Conversation/History lookup in parallel
+    const [banksRes, baseScopeVersion, existingConvAndHist] = await Promise.all([
       query<{ id: string; name: string }>(
         `SELECT id, name FROM botbuddy_banks
          WHERE id = ANY($1::uuid[]) AND user_id = $2`,
-        [bankIdsToScope, auth.user.id]
+        [bankIdsToScope, auth.orgOwnerId]
       ),
-      getBankScopeVersion(auth.user.id, bankIdsToScope),
+      getBankScopeVersion(auth.orgOwnerId, bankIdsToScope),
       data.conversationId
         ? Promise.all([
             query<{ id: string }>(
@@ -126,14 +214,18 @@ export async function POST(req: NextRequest) {
         : Promise.resolve(null),
     ]);
 
-    const primaryBank = banksRes.rows.find((b) => b.id === data.bankId);
+    const scopeVersion = packageScope
+      ? `${baseScopeVersion}|pkg:${packageScope.packageId}:${packageScope.allIds.slice().sort().join(",")}`
+      : baseScopeVersion;
+
+    const primaryBank = banksRes.rows.find((b) => b.id === resolvedBankId);
     if (!primaryBank) {
       return NextResponse.json({ error: "Selected bank not found." }, { status: 404 });
     }
 
     let compareBankName: string | null = null;
     if (data.mode === "compare_banks") {
-      const cb = banksRes.rows.find((b) => b.id === data.compareBankId);
+      const cb = banksRes.rows.find((b) => b.id === resolvedCompareBankId);
       if (!cb) {
         return NextResponse.json({ error: "Comparison bank not found." }, { status: 404 });
       }
@@ -159,21 +251,24 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Create conversation if new (or update metadata in background if existing)
+    const resolvedBranchId = auth.user.branchId || packageScope?.branchId || null;
+
     if (!conversationId) {
       const autoTitle =
         data.question.length > 72 ? `${data.question.slice(0, 72)}...` : data.question;
       const convIns = await query<{ id: string }>(
         `INSERT INTO botbuddy_conversations (
-          user_id, bank_id, compare_bank_id, document_id, compare_document_id,
+          user_id, branch_id, package_id, bank_id, compare_bank_id, document_id, compare_document_id,
           mode, title, language
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING id`,
         [
           auth.user.id,
-          data.bankId,
-          data.mode === "compare_banks" ? data.compareBankId : null,
+          resolvedBranchId,
+          packageScope?.packageId || null,
+          resolvedBankId,
+          data.mode === "compare_banks" ? resolvedCompareBankId : null,
           data.documentId || null,
           data.mode === "compare_documents" || data.mode === "compare_boq_manual"
             ? data.compareDocumentId || null
@@ -187,17 +282,21 @@ export async function POST(req: NextRequest) {
     } else {
       void query(
         `UPDATE botbuddy_conversations
-         SET bank_id = $1,
-             compare_bank_id = $2,
-             document_id = $3,
-             compare_document_id = $4,
-             mode = $5,
-             language = $6,
+         SET branch_id = COALESCE($1, branch_id),
+             package_id = $2,
+             bank_id = $3,
+             compare_bank_id = $4,
+             document_id = $5,
+             compare_document_id = $6,
+             mode = $7,
+             language = $8,
              updated_at = NOW()
-         WHERE id = $7 AND user_id = $8`,
+         WHERE id = $9 AND user_id = $10`,
         [
-          data.bankId,
-          data.mode === "compare_banks" ? data.compareBankId : null,
+          resolvedBranchId,
+          packageScope?.packageId || null,
+          resolvedBankId,
+          data.mode === "compare_banks" ? resolvedCompareBankId : null,
           data.documentId || null,
           data.mode === "compare_documents" || data.mode === "compare_boq_manual"
             ? data.compareDocumentId || null
@@ -210,7 +309,6 @@ export async function POST(req: NextRequest) {
       ).catch(() => {});
     }
 
-    // Check version-invalidated RAG cache BEFORE running retrieval or Gemini!
     const hasLiveVision = Boolean(data.liveVisionImages && data.liveVisionImages.length > 0);
     const lastUserTurn = [...orderedHistory]
       .reverse()
@@ -218,7 +316,7 @@ export async function POST(req: NextRequest) {
     const isShortFollowUp =
       data.question.split(/\s+/).length <= 7 &&
       Boolean(lastUserTurn) &&
-      !/\b(page|section|material|board|elements|design|banking hall|hvac|mep|floor|plan|drawing)\b/i.test(
+      !/\b(page|section|material|board|elements|design|banking hall|hvac|mep|floor|plan|drawing|boq|electrical|mumty|covered|area|ton|ups|it|lop)\b/i.test(
         data.question
       );
     const retrievalQuery = isShortFollowUp
@@ -229,10 +327,12 @@ export async function POST(req: NextRequest) {
     const cacheKey = buildRagCacheKey({
       userId: auth.user.id,
       mode: data.mode,
-      bankId: data.bankId,
-      compareBankId: data.compareBankId,
+      bankId: resolvedBankId,
+      branchId: resolvedBranchId,
+      packageId: packageScope?.packageId || null,
+      compareBankId: resolvedCompareBankId,
       documentId: data.documentId,
-      documentIds: data.documentIds,
+      documentIds: primaryIds.length > 0 ? primaryIds : null,
       compareDocumentId: data.compareDocumentId,
       categoryFilter: data.categoryFilter,
       language: data.language,
@@ -241,7 +341,6 @@ export async function POST(req: NextRequest) {
       historyContextKey: isShortFollowUp ? lastUserTurn : "",
     });
 
-    // Insert user message in parallel with cache check!
     const [userMsgRes, cachedHit] = await Promise.all([
       !data.regenerate
         ? query<{ id: string }>(
@@ -256,7 +355,6 @@ export async function POST(req: NextRequest) {
 
     const userMessageId = userMsgRes.rows[0]?.id || null;
 
-    // FAST PATH: Cache Hit (0 Gemini calls, 0 embedding calls, instant citations + page images!)
     if (cachedHit) {
       const assistantIns = await query<{ id: string; created_at: Date }>(
         `INSERT INTO botbuddy_messages (
@@ -338,32 +436,24 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Retrieve evidence + structured BOQ items with parallel hybrid RAG
-    const primaryIds =
-      data.documentIds && data.documentIds.length > 0
-        ? Array.from(new Set(data.documentIds))
-        : data.documentId
-        ? [data.documentId]
-        : [];
-    const docLabelIds = Array.from(
-      new Set([...primaryIds, data.compareDocumentId].filter((x): x is string => Boolean(x)))
-    );
     const [{ passages, boqItems }, docLabelsRes] = await Promise.all([
       retrieveEvidenceForChat({
-        userId: auth.user.id,
+        userId: auth.orgOwnerId,
+        user: auth.user,
         mode: data.mode,
-        bankId: data.bankId,
-        compareBankId: data.compareBankId,
+        bankId: resolvedBankId,
+        compareBankId: resolvedCompareBankId,
         documentId: data.documentId,
         documentIds: primaryIds.length > 0 ? primaryIds : null,
         compareDocumentId: data.compareDocumentId,
+        packageScope,
         categoryFilter: data.categoryFilter,
         question: retrievalQuery,
       }),
-      docLabelIds.length > 0
+      requestedDocIds.length > 0
         ? query<{ id: string; title: string; edition: string; version_number: number }>(
             "SELECT id, title, edition, version_number FROM botbuddy_documents WHERE id = ANY($1::uuid[]) AND user_id = $2",
-            [docLabelIds, auth.user.id]
+            [requestedDocIds, auth.orgOwnerId]
           )
         : Promise.resolve({
             rows: [] as Array<{
@@ -383,7 +473,7 @@ export async function POST(req: NextRequest) {
 
     const citationMap = new Map<string, Citation>();
     for (const p of passages) {
-      const key = `${p.citation.documentId}:${p.citation.pageNumber}`;
+      const key = `${p.citation.documentId}:${p.citation.sourceType || "pdf_page"}:${p.citation.pageNumber}`;
       const prev = citationMap.get(key);
       if (!prev || p.citation.score > prev.score) {
         citationMap.set(key, p.citation);
@@ -401,6 +491,24 @@ export async function POST(req: NextRequest) {
             .join("; ")
         : formatDocLbl(data.documentId);
 
+    const packageContext =
+      data.mode === "package_linked" && packageScope
+        ? {
+            title: packageScope.title,
+            projectRef: packageScope.projectRef,
+            branchName: packageScope.branchName,
+            branchCode: packageScope.branchCode,
+            hasBoq: packageScope.boqIds.length > 0,
+            hasManual: packageScope.manualIds.length > 0,
+            manualLabel: packageScope.manualDocumentTitle
+              ? `${packageScope.manualDocumentTitle}${
+                  packageScope.manualDocumentEdition ? ` (${packageScope.manualDocumentEdition})` : ""
+                }`
+              : null,
+            hasLop: packageScope.lopIds.length > 0,
+          }
+        : null;
+
     const ragInput = {
       question: data.question,
       language: data.language,
@@ -409,6 +517,7 @@ export async function POST(req: NextRequest) {
       compareBankName,
       primaryDocLabel,
       compareDocLabel: formatDocLbl(data.compareDocumentId),
+      packageContext,
       evidence: passages.map((p) => ({
         citation: p.citation,
         content: p.content,
@@ -425,7 +534,6 @@ export async function POST(req: NextRequest) {
       })),
     };
 
-    // STREAMING SSE PATH: Send citations & page preview image URLs immediately, then stream Gemini tokens live!
     if (wantsStream) {
       const capturedConvId = conversationId;
       const sseStream = new ReadableStream<Uint8Array>({
@@ -461,7 +569,9 @@ export async function POST(req: NextRequest) {
                   model: generated.model,
                   cached: false,
                   evidenceCount: passages.length,
+                  boqItemCount: boqItems.length,
                   usedLiveVision: hasLiveVision,
+                  packageId: packageScope?.packageId || null,
                   usage: generated.usage || null,
                 }),
               ]
@@ -475,7 +585,7 @@ export async function POST(req: NextRequest) {
                 ? setCachedRagAnswer({
                     cacheKey,
                     userId: auth.user.id,
-                    bankId: data.bankId,
+                    bankId: resolvedBankId,
                     scopeVersion,
                     language: data.language,
                     question: retrievalQuery,
@@ -503,7 +613,9 @@ export async function POST(req: NextRequest) {
                     model: generated.model,
                     cached: false,
                     evidenceCount: passages.length,
+                    boqItemCount: boqItems.length,
                     usedLiveVision: hasLiveVision,
+                    packageId: packageScope?.packageId || null,
                   },
                   createdAt: assistantIns.rows[0].created_at.toISOString(),
                 },
@@ -531,7 +643,6 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // NON-STREAMING JSON PATH (backwards compatible)
     const generated = await generateGroundedAnswer(ragInput);
 
     const assistantIns = await query<{ id: string; created_at: Date }>(
@@ -550,7 +661,9 @@ export async function POST(req: NextRequest) {
           model: generated.model,
           cached: false,
           evidenceCount: passages.length,
+          boqItemCount: boqItems.length,
           usedLiveVision: hasLiveVision,
+          packageId: packageScope?.packageId || null,
           usage: generated.usage || null,
         }),
       ]
@@ -564,7 +677,7 @@ export async function POST(req: NextRequest) {
         ? setCachedRagAnswer({
             cacheKey,
             userId: auth.user.id,
-            bankId: data.bankId,
+            bankId: resolvedBankId,
             scopeVersion,
             language: data.language,
             question: retrievalQuery,
@@ -590,7 +703,9 @@ export async function POST(req: NextRequest) {
           model: generated.model,
           cached: false,
           evidenceCount: passages.length,
+          boqItemCount: boqItems.length,
           usedLiveVision: hasLiveVision,
+          packageId: packageScope?.packageId || null,
         },
         createdAt: assistantIns.rows[0].created_at.toISOString(),
       },

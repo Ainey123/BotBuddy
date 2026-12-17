@@ -1,13 +1,11 @@
 import { del } from "@vercel/blob";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAuth } from "@/lib/auth";
+import { canUserAccessDocument, UUID_REGEX } from "@/lib/access-control";
+import { logAuditEvent } from "@/lib/audit";
+import { getRequestIp, requireAuth, requireSuperAdmin } from "@/lib/auth";
 import { clearRagMemoryCache } from "@/lib/cache";
 import { query, withUserTransaction } from "@/lib/db";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
-
-const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const patchDocSchema = z.object({
   title: z.string().trim().min(2).max(240).optional(),
@@ -62,21 +60,37 @@ class DocumentNotFoundError extends Error {
 }
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id } = await context.params;
   if (!UUID_REGEX.test(id)) {
     return NextResponse.json({ error: "Invalid document ID." }, { status: 400 });
   }
 
+  const allowed = await canUserAccessDocument(auth.user, auth.orgOwnerId, id);
+  if (!allowed) {
+    return NextResponse.json({ error: "Document not found." }, { status: 404 });
+  }
+
+  const sheetRaw = new URL(req.url).searchParams.get("sheet");
+  const sheetFilter =
+    sheetRaw && Number.isFinite(Number.parseInt(sheetRaw, 10))
+      ? Number.parseInt(sheetRaw, 10)
+      : null;
+
   const docRes = await query<{
     id: string;
     user_id: string;
     bank_id: string;
     bank_name: string;
+    branch_id: string | null;
+    branch_name: string | null;
+    branch_code: string | null;
+    visibility_scope: string | null;
+    source_format: string | null;
     title: string;
     original_filename: string;
     document_family: string | null;
@@ -99,25 +113,35 @@ export async function GET(
     visual_pages_count: number;
     chunk_count: number;
     boq_item_count: string;
+    worksheet_count: string;
     status: string;
     error_message: string | null;
     metadata: Record<string, unknown>;
     created_at: Date;
     updated_at: Date;
   }>(
-    `SELECT d.*, b.name AS bank_name,
-            (SELECT count(*)::text FROM botbuddy_boq_items bi WHERE bi.document_id = d.id) AS boq_item_count
+    `SELECT d.*, b.name AS bank_name, br.name AS branch_name, br.branch_code,
+            (SELECT count(*)::text FROM botbuddy_boq_items bi WHERE bi.document_id = d.id) AS boq_item_count,
+            (SELECT count(*)::text FROM botbuddy_document_worksheets dw WHERE dw.document_id = d.id) AS worksheet_count
      FROM botbuddy_documents d
      JOIN botbuddy_banks b ON b.id = d.bank_id
+     LEFT JOIN botbuddy_branches br ON br.id = d.branch_id
      WHERE d.id = $1 AND d.user_id = $2`,
-    [id, auth.user.id]
+    [id, auth.orgOwnerId]
   );
 
   if (docRes.rows.length === 0) {
     return NextResponse.json({ error: "Document not found." }, { status: 404 });
   }
 
-  const [sectionsRes, boqSampleRes, jobsRes] = await Promise.all([
+  const boqParams: unknown[] = [id, auth.orgOwnerId];
+  let boqSheetClause = "";
+  if (sheetFilter !== null) {
+    boqParams.push(sheetFilter);
+    boqSheetClause = `AND COALESCE(sheet_index, page_number) = $${boqParams.length}`;
+  }
+
+  const [sectionsRes, worksheetsRes, boqSampleRes, jobsRes] = await Promise.all([
     query<{
       section_title: string;
       first_page: number;
@@ -129,12 +153,35 @@ export async function GET(
        GROUP BY section_title
        ORDER BY MIN(page_number) ASC
        LIMIT 60`,
-      [id, auth.user.id]
+      [id, auth.orgOwnerId]
+    ),
+    query<{
+      id: string;
+      document_id: string;
+      sheet_index: number;
+      sheet_name: string;
+      sheet_type: "summary" | "boq" | "osi" | "approval" | "other";
+      row_count: number;
+      col_count: number;
+      has_embedded_images: boolean;
+      ocr_notes: string | null;
+      summary_json: Record<string, unknown>;
+    }>(
+      `SELECT id, document_id, sheet_index, sheet_name, sheet_type,
+              row_count, col_count, has_embedded_images, ocr_notes, summary_json
+       FROM botbuddy_document_worksheets
+       WHERE document_id = $1 AND user_id = $2
+       ORDER BY sheet_index ASC`,
+      [id, auth.orgOwnerId]
     ),
     query<{
       id: string;
       page_number: number;
       row_index: number;
+      worksheet_name: string | null;
+      sheet_index: number | null;
+      row_type: "item" | "section_total" | "grand_total" | "note" | "osi" | null;
+      source_row_number: number | null;
       section_heading: string | null;
       item_no: string | null;
       description: string;
@@ -143,14 +190,15 @@ export async function GET(
       rate: string | null;
       total: string | null;
       raw_row: string;
+      metadata: Record<string, unknown> | null;
     }>(
-      `SELECT id, page_number, row_index, section_heading, item_no, description,
-              unit, quantity, rate, total, raw_row
+      `SELECT id, page_number, row_index, worksheet_name, sheet_index, row_type, source_row_number,
+              section_heading, item_no, description, unit, quantity, rate, total, raw_row, metadata
        FROM botbuddy_boq_items
-       WHERE document_id = $1 AND user_id = $2
-       ORDER BY page_number ASC, row_index ASC
-       LIMIT 50`,
-      [id, auth.user.id]
+       WHERE document_id = $1 AND user_id = $2 ${boqSheetClause}
+       ORDER BY COALESCE(sheet_index, page_number) ASC, row_index ASC
+       LIMIT 450`,
+      boqParams
     ),
     query<{
       id: string;
@@ -164,7 +212,7 @@ export async function GET(
        WHERE document_id = $1 AND user_id = $2
        ORDER BY created_at DESC
        LIMIT 3`,
-      [id, auth.user.id]
+      [id, auth.orgOwnerId]
     ),
   ]);
 
@@ -175,6 +223,11 @@ export async function GET(
       userId: r.user_id,
       bankId: r.bank_id,
       bankName: r.bank_name,
+      branchId: r.branch_id,
+      branchName: r.branch_name,
+      branchCode: r.branch_code,
+      visibilityScope: r.visibility_scope || (r.branch_id ? "branch" : "library"),
+      sourceFormat: r.source_format || "pdf",
       title: r.title,
       originalFilename: r.original_filename,
       documentFamily: r.document_family || r.title,
@@ -189,8 +242,8 @@ export async function GET(
       fileHash: r.file_hash,
       fileSizeBytes: Number(r.file_size_bytes),
       mimeType: r.mime_type,
-      // Never expose raw private Blob URL directly to clients
       hasStoredFile: Boolean(r.storage_key),
+      storageKey: null,
       storageProvider: r.storage_provider,
       pageCount: r.page_count,
       processedPages: r.processed_pages,
@@ -198,6 +251,7 @@ export async function GET(
       visualPagesCount: r.visual_pages_count,
       chunkCount: r.chunk_count,
       boqItemCount: Number(r.boq_item_count || 0),
+      worksheetCount: Number(r.worksheet_count || 0),
       status: r.status,
       errorMessage: r.error_message,
       metadata: r.metadata || {},
@@ -209,10 +263,26 @@ export async function GET(
       firstPage: s.first_page,
       pageCount: Number(s.page_count),
     })),
+    worksheets: worksheetsRes.rows.map((w) => ({
+      id: w.id,
+      documentId: w.document_id,
+      sheetIndex: w.sheet_index,
+      sheetName: w.sheet_name,
+      sheetType: w.sheet_type,
+      rowCount: w.row_count,
+      colCount: w.col_count,
+      hasEmbeddedImages: w.has_embedded_images,
+      ocrNotes: w.ocr_notes,
+      summaryJson: w.summary_json || {},
+    })),
     boqItems: boqSampleRes.rows.map((b) => ({
       id: b.id,
       pageNumber: b.page_number,
       rowIndex: b.row_index,
+      worksheetName: b.worksheet_name,
+      sheetIndex: b.sheet_index,
+      rowType: b.row_type || "item",
+      sourceRowNumber: b.source_row_number,
       sectionHeading: b.section_heading,
       itemNo: b.item_no,
       description: b.description,
@@ -221,6 +291,7 @@ export async function GET(
       rate: b.rate !== null ? Number(b.rate) : null,
       total: b.total !== null ? Number(b.total) : null,
       rawRow: b.raw_row,
+      metadata: b.metadata || {},
     })),
     recentJobs: jobsRes.rows.map((j) => ({
       id: j.id,
@@ -236,10 +307,8 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
   if (!UUID_REGEX.test(id)) {
     return NextResponse.json({ error: "Invalid document ID." }, { status: 400 });
@@ -312,11 +381,13 @@ export async function PATCH(
       return NextResponse.json({ error: "No fields provided." }, { status: 400 });
     }
 
-    params.push(id, auth.user.id);
-    const updatedDoc = await withUserTransaction(auth.user.id, async (client) => {
+    params.push(id, auth.orgOwnerId);
+    const updatedDoc = await withUserTransaction(auth.orgOwnerId, async (client) => {
       const res = await client.query<{
         id: string;
         bank_id: string;
+        branch_id: string | null;
+        title: string;
         document_family: string | null;
         lifecycle_status: string;
         status: string;
@@ -324,7 +395,7 @@ export async function PATCH(
         `UPDATE botbuddy_documents
          SET ${sets.join(", ")}, updated_at = NOW()
          WHERE id = $${params.length - 1} AND user_id = $${params.length}
-         RETURNING id, bank_id, document_family, lifecycle_status, status`,
+         RETURNING id, bank_id, branch_id, title, document_family, lifecycle_status, status`,
         params
       );
 
@@ -338,20 +409,20 @@ export async function PATCH(
            SET lifecycle_status = 'archived', updated_at = NOW()
            WHERE user_id = $1
              AND bank_id = $2
-             AND id <> $3
-             AND LOWER(document_family) = LOWER($4)
+             AND COALESCE(branch_id::text, '') = COALESCE($3::text, '')
+             AND id <> $4
+             AND LOWER(document_family) = LOWER($5)
              AND lifecycle_status = 'latest'`,
-          [auth.user.id, doc.bank_id, doc.id, doc.document_family]
+          [auth.orgOwnerId, doc.bank_id, doc.branch_id, doc.id, doc.document_family]
         );
       }
 
-      // If marked failed, also close out any active running job so failed docs can be cleanly deleted
       if (parsed.data.status === "failed") {
         await client.query(
           `UPDATE botbuddy_document_processing_jobs
            SET status = 'failed', updated_at = NOW(), completed_at = NOW()
            WHERE document_id = $1 AND user_id = $2 AND status IN ('queued', 'running')`,
-          [doc.id, auth.user.id]
+          [doc.id, auth.orgOwnerId]
         );
       }
 
@@ -363,6 +434,23 @@ export async function PATCH(
     }
 
     clearRagMemoryCache();
+    await logAuditEvent({
+      actor: auth.user,
+      branchId: updatedDoc.branch_id,
+      action:
+        parsed.data.lifecycleStatus === "archived" ? "document_archive" : "document_update",
+      targetType: "document",
+      targetId: updatedDoc.id,
+      summary:
+        parsed.data.lifecycleStatus === "archived"
+          ? `Archived document "${updatedDoc.title}".`
+          : `Updated document "${updatedDoc.title}".`,
+      metadata: {
+        lifecycleStatus: updatedDoc.lifecycle_status,
+        status: updatedDoc.status,
+      },
+      ipAddress: getRequestIp(req),
+    });
     return NextResponse.json({
       updated: true,
       id: updatedDoc.id,
@@ -379,10 +467,8 @@ export async function DELETE(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
   if (!UUID_REGEX.test(id)) {
     return NextResponse.json({ error: "Invalid document ID." }, { status: 400 });
@@ -390,10 +476,11 @@ export async function DELETE(
 
   try {
     // 1. Transactional DB verification, active-job guard, and exclusive cleanup
-    const txResult = await withUserTransaction(auth.user.id, async (client) => {
+    const txResult = await withUserTransaction(auth.orgOwnerId, async (client) => {
       const lockRes = await client.query<{
         id: string;
         bank_id: string;
+        branch_id: string | null;
         bank_name: string;
         title: string;
         edition: string;
@@ -402,13 +489,13 @@ export async function DELETE(
         storage_key: string | null;
         updated_at: Date;
       }>(
-        `SELECT d.id, d.bank_id, b.name AS bank_name, d.title, d.edition,
+        `SELECT d.id, d.bank_id, d.branch_id, b.name AS bank_name, d.title, d.edition,
                 d.version_number, d.status, d.storage_key, d.updated_at
          FROM botbuddy_documents d
          JOIN botbuddy_banks b ON b.id = d.bank_id
          WHERE d.id = $1 AND d.user_id = $2
          FOR UPDATE OF d`,
-        [id, auth.user.id]
+        [id, auth.orgOwnerId]
       );
 
       if (lockRes.rows.length === 0) {
@@ -416,9 +503,6 @@ export async function DELETE(
       }
       const doc = lockRes.rows[0];
 
-      // Prevent deletion while an active upload/processing operation is running
-      // (a 15-minute freshness window ensures genuinely active jobs are protected
-      // while abandoned/crashed uploads can still be cleaned up later)
       const isRecentlyActiveStatus =
         (doc.status === "uploading" ||
           doc.status === "queued" ||
@@ -433,7 +517,7 @@ export async function DELETE(
            AND status IN ('queued', 'running')
            AND updated_at > NOW() - INTERVAL '15 minutes'
          LIMIT 1`,
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
 
       if (isRecentlyActiveStatus || activeJobRes.rows.length > 0) {
@@ -442,7 +526,6 @@ export async function DELETE(
         );
       }
 
-      // Collect private Blob URLs exclusively belonging to this document
       const pageImgsRes = await client.query<{
         thumbnail_storage_key: string | null;
         preview_storage_key: string | null;
@@ -451,7 +534,7 @@ export async function DELETE(
          FROM botbuddy_document_pages
          WHERE document_id = $1 AND user_id = $2
            AND (thumbnail_storage_key IS NOT NULL OR preview_storage_key IS NOT NULL)`,
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
 
       const blobUrlSet = new Set<string>();
@@ -467,7 +550,6 @@ export async function DELETE(
         }
       }
 
-      // Guard against deleting any Blob URL shared by another document row (defensive check)
       const candidateUrls = Array.from(blobUrlSet);
       let exclusiveBlobUrls = candidateUrls;
       if (candidateUrls.length > 0) {
@@ -487,47 +569,60 @@ export async function DELETE(
       }
 
       // Delete exclusive child rows explicitly for accurate removed counts & full safety
+      await client.query(
+        "DELETE FROM botbuddy_document_worksheets WHERE document_id = $1 AND user_id = $2",
+        [doc.id, auth.orgOwnerId]
+      );
+      await client.query(
+        "DELETE FROM botbuddy_branch_documents WHERE document_id = $1",
+        [doc.id]
+      );
+      await client.query(
+        "DELETE FROM botbuddy_package_documents WHERE document_id = $1",
+        [doc.id]
+      );
+      await client.query(
+        "UPDATE botbuddy_document_packages SET manual_document_id = NULL, updated_at = NOW() WHERE manual_document_id = $1",
+        [doc.id]
+      );
       const delBoq = await client.query(
         "DELETE FROM botbuddy_boq_items WHERE document_id = $1 AND user_id = $2",
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
       const delEmbed = await client.query(
         "DELETE FROM botbuddy_document_embeddings WHERE document_id = $1 AND user_id = $2",
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
       const delChunks = await client.query(
         "DELETE FROM botbuddy_document_chunks WHERE document_id = $1 AND user_id = $2",
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
       const delPages = await client.query(
         "DELETE FROM botbuddy_document_pages WHERE document_id = $1 AND user_id = $2",
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
       const delJobs = await client.query(
         "DELETE FROM botbuddy_document_processing_jobs WHERE document_id = $1 AND user_id = $2",
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
 
-      // Detach conversation pointers to this deleted document (never delete conversations)
       await client.query(
         `UPDATE botbuddy_conversations
          SET document_id = CASE WHEN document_id = $1 THEN NULL ELSE document_id END,
              compare_document_id = CASE WHEN compare_document_id = $1 THEN NULL ELSE compare_document_id END,
              updated_at = NOW()
-         WHERE user_id = $2 AND (document_id = $1 OR compare_document_id = $1)`,
-        [doc.id, auth.user.id]
+         WHERE document_id = $1 OR compare_document_id = $1`,
+        [doc.id]
       );
 
-      // Invalidate cached RAG answers for this bank so deleted content is never served
       await client.query(
-        "DELETE FROM botbuddy_rag_cache WHERE user_id = $1 AND bank_id = $2",
-        [auth.user.id, doc.bank_id]
+        "DELETE FROM botbuddy_rag_cache WHERE bank_id = $1",
+        [doc.bank_id]
       );
 
-      // Finally remove ONLY this single document row
       await client.query(
         "DELETE FROM botbuddy_documents WHERE id = $1 AND user_id = $2",
-        [doc.id, auth.user.id]
+        [doc.id, auth.orgOwnerId]
       );
 
       return {
@@ -545,6 +640,16 @@ export async function DELETE(
 
     // Clear in-memory RAG LRU cache immediately
     clearRagMemoryCache();
+    await logAuditEvent({
+      actor: auth.user,
+      branchId: txResult.doc.branch_id,
+      action: "document_delete",
+      targetType: "document",
+      targetId: txResult.doc.id,
+      summary: `Deleted document "${txResult.doc.title}" (${txResult.doc.edition}) from ${txResult.doc.bank_name}.`,
+      metadata: { removedCounts: txResult.removedCounts },
+      ipAddress: getRequestIp(req),
+    });
 
     // 2. Remove exclusive private Vercel Blob files AFTER DB commit;
     // handle partial Blob deletion failures gracefully without failing the whole request

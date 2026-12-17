@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAuth } from "@/lib/auth";
+import { appendAccessibleDocumentsClause } from "@/lib/access-control";
+import { requireAuth, requireSuperAdmin } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const createBankSchema = z.object({
   name: z.string().trim().min(2).max(120),
@@ -17,11 +17,22 @@ const createBankSchema = z.object({
     .default("#0f766e"),
 });
 
-export async function GET() {
-  const auth = await requireAuth();
+export async function GET(req: NextRequest) {
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
 
   try {
+    const params: unknown[] = [auth.orgOwnerId];
+    const docAccess = appendAccessibleDocumentsClause(auth.user, "d", params);
+    let bankFilter = "";
+    if (!auth.isSuperAdmin) {
+      if (!auth.user.bankId) {
+        return NextResponse.json({ banks: [] });
+      }
+      params.push(auth.user.bankId);
+      bankFilter = `AND b.id = $${params.length}::uuid`;
+    }
+
     const res = await query<{
       id: string;
       user_id: string;
@@ -43,11 +54,11 @@ export async function GET() {
         COUNT(d.id) FILTER (WHERE d.status = 'ready')::text AS ready_doc_count,
         COALESCE(SUM(d.page_count), 0)::text AS total_pages
        FROM botbuddy_banks b
-       LEFT JOIN botbuddy_documents d ON d.bank_id = b.id
-       WHERE b.user_id = $1
+       LEFT JOIN botbuddy_documents d ON d.bank_id = b.id AND d.user_id = $1 AND ${docAccess}
+       WHERE b.user_id = $1 ${bankFilter}
        GROUP BY b.id
        ORDER BY b.created_at ASC`,
-      [auth.user.id]
+      params
     );
 
     return NextResponse.json({
@@ -73,10 +84,8 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
 
   try {
     const body = await req.json();
@@ -90,7 +99,7 @@ export async function POST(req: NextRequest) {
 
     const dup = await query<{ id: string }>(
       "SELECT id FROM botbuddy_banks WHERE user_id = $1 AND LOWER(name) = LOWER($2)",
-      [auth.user.id, parsed.data.name]
+      [auth.orgOwnerId, parsed.data.name]
     );
     if (dup.rows.length > 0) {
       return NextResponse.json(
@@ -114,7 +123,7 @@ export async function POST(req: NextRequest) {
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, user_id, name, short_code, logo_url, description, accent_color, created_at, updated_at`,
       [
-        auth.user.id,
+        auth.orgOwnerId,
         parsed.data.name,
         parsed.data.shortCode || null,
         parsed.data.logoUrl || null,

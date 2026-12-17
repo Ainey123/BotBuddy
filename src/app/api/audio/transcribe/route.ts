@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { requireAuth } from "@/lib/auth";
 import { GeminiRateLimitError, transcribeAudioWithGemini } from "@/lib/gemini";
 import { checkRateLimit } from "@/lib/rate-limit";
 import type { Language } from "@/types/botbuddy";
@@ -47,8 +48,11 @@ function normalizeAudioMime(rawType: string, filename: string): string | null {
  * Roman Urdu, and English technical questions (mic recordings & audio file uploads).
  */
 export async function POST(req: NextRequest) {
+  const auth = await requireAuth(req);
+  if (auth.error) return auth.error;
+
   const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-  const rl = checkRateLimit(`audio-transcribe:${ip}`, 25, 10 * 60_000);
+  const rl = checkRateLimit(`audio-transcribe:${auth.user.id}:${ip}`, 25, 10 * 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       {

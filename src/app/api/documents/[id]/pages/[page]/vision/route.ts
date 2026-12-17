@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { canUserAccessDocument } from "@/lib/access-control";
 import { requireAuth } from "@/lib/auth";
 import { formatVectorLiteral, query } from "@/lib/db";
 import {
@@ -9,7 +10,6 @@ import {
   embedTexts,
   GeminiRateLimitError,
 } from "@/lib/gemini";
-import { isOwnerRequest } from "@/lib/owner-guard";
 import { chunkPageContent } from "@/lib/pdf-heuristics";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -24,13 +24,17 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string; page: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id: documentId, page: pageParam } = await context.params;
   const pageNumber = Number.parseInt(pageParam, 10);
 
   if (!Number.isFinite(pageNumber) || pageNumber < 1 || pageNumber > 5000) {
     return NextResponse.json({ error: "Invalid page number." }, { status: 400 });
+  }
+
+  if (!(await canUserAccessDocument(auth.user, auth.orgOwnerId, documentId))) {
+    return NextResponse.json({ error: "Document not found." }, { status: 404 });
   }
 
   const rl = checkRateLimit(`vision-page:${auth.user.id}`, 40, 10 * 60_000);
@@ -59,7 +63,7 @@ export async function POST(
        FROM botbuddy_documents d
        JOIN botbuddy_banks b ON b.id = d.bank_id
        WHERE d.id = $1 AND d.user_id = $2`,
-      [documentId, auth.user.id]
+      [documentId, auth.orgOwnerId]
     );
 
     if (docRes.rows.length === 0) {
@@ -76,7 +80,7 @@ export async function POST(
       `SELECT extracted_text, section_title, page_label, has_garbled_text
        FROM botbuddy_document_pages
        WHERE document_id = $1 AND page_number = $2 AND user_id = $3`,
-      [doc.id, pageNumber, auth.user.id]
+      [doc.id, pageNumber, auth.orgOwnerId]
     );
 
     const existing = pageRes.rows[0];
@@ -112,10 +116,9 @@ export async function POST(
       .join("\n\n")
       .trim();
 
-    const canPersistToSharedDb =
-      auth.user.email !== "workspace@botbuddy.local" || (await isOwnerRequest(req));
+    const canPersistToSharedDb = auth.isSuperAdmin;
 
-    // Public visitors receive live read-only Vision inspection without modifying approved DB records
+    // Branch users receive live read-only Vision inspection without modifying approved DB records
     if (!canPersistToSharedDb) {
       return NextResponse.json({
         ok: true,
@@ -145,7 +148,7 @@ export async function POST(
         char_count = EXCLUDED.char_count,
         updated_at = NOW()`,
       [
-        auth.user.id,
+        auth.orgOwnerId,
         doc.bank_id,
         doc.id,
         pageNumber,
@@ -161,7 +164,7 @@ export async function POST(
     // Refresh chunks + embeddings for this page so future RAG queries immediately use Vision OCR!
     await query(
       "DELETE FROM botbuddy_document_chunks WHERE document_id = $1 AND page_number = $2 AND user_id = $3",
-      [doc.id, pageNumber, auth.user.id]
+      [doc.id, pageNumber, auth.orgOwnerId]
     );
 
     const chunks = chunkPageContent({
@@ -188,7 +191,7 @@ export async function POST(
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
           RETURNING id`,
           [
-            auth.user.id,
+            auth.orgOwnerId,
             doc.bank_id,
             doc.id,
             pageNumber,
@@ -205,7 +208,7 @@ export async function POST(
           )
           VALUES ($1, $2, $3, $4, $5, $6::vector)`,
           [
-            auth.user.id,
+            auth.orgOwnerId,
             doc.bank_id,
             doc.id,
             chunkIns.rows[0].id,

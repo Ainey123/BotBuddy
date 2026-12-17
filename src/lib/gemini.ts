@@ -308,7 +308,7 @@ CRITICAL BOQ ACCURACY RULE: Never invent or estimate missing quantities, rates, 
       ],
       config: {
         temperature: 0.1,
-        maxOutputTokens: 2500,
+        maxOutputTokens: 4096,
         responseMimeType: "application/json",
       },
     })
@@ -342,9 +342,15 @@ CRITICAL BOQ ACCURACY RULE: Never invent or estimate missing quantities, rates, 
           }))
       : undefined;
 
+    const extractedStr =
+      typeof parsed.extractedText === "string" && parsed.extractedText.trim()
+        ? parsed.extractedText
+        : typeof parsed.summary === "string" && parsed.summary.trim()
+        ? parsed.summary
+        : "";
     return {
       summary: typeof parsed.summary === "string" ? parsed.summary : "",
-      extractedText: typeof parsed.extractedText === "string" ? parsed.extractedText : "",
+      extractedText: extractedStr,
       detectedSection:
         typeof parsed.detectedSection === "string" && parsed.detectedSection.trim()
           ? parsed.detectedSection.trim()
@@ -448,6 +454,17 @@ export async function transcribeAudioWithGemini(params: {
   }
 }
 
+export interface RagPackageContext {
+  title: string;
+  projectRef: string;
+  branchName: string;
+  branchCode: string;
+  hasBoq: boolean;
+  hasManual: boolean;
+  manualLabel: string | null;
+  hasLop: boolean;
+}
+
 export interface RagGenerationInput {
   question: string;
   language: Language;
@@ -456,6 +473,7 @@ export interface RagGenerationInput {
   compareBankName?: string | null;
   primaryDocLabel?: string | null;
   compareDocLabel?: string | null;
+  packageContext?: RagPackageContext | null;
   evidence: Array<{
     citation: Citation;
     content: string;
@@ -491,7 +509,18 @@ function buildRagPromptPayload(input: RagGenerationInput) {
 - Use structured markdown sections like **Answer:**, **Details:**, and **Sources:**.`;
 
   let isolationRule: string;
-  if (input.mode === "compare_banks" && input.compareBankName) {
+  if (input.mode === "package_linked" && input.packageContext) {
+    const pc = input.packageContext;
+    isolationRule = `LINKED BRANCH DOCUMENT PACKAGE MODE (${input.primaryBankName} — ${pc.branchName} [${pc.branchCode}]):
+- Active Package: "${pc.title}"${pc.projectRef ? ` (Project Ref: ${pc.projectRef})` : ""}.
+- Attached document roles in this package:
+  * BOQ Document(s): ${pc.hasBoq ? "LINKED" : "NOT LINKED"}
+  * Bank Design Manual Edition: ${pc.hasManual ? `LINKED (${pc.manualLabel || "Linked Manual"})` : "NOT LINKED — DO NOT invent or recall manual rules from memory! If the user asks to compare against a Bank Design Manual or check manual compliance, clearly state that no Bank Design Manual edition is currently linked to this branch package and ask the Super Admin to assign the applicable edition."}
+  * LOP / Working Drawings: ${pc.hasLop ? "LINKED" : "NOT LINKED"}
+- Treat the linked BOQ, Bank Design Manual, and LOP / Working Drawings as ONE unified project context for this branch ONLY.
+- Cross-check findings across all available roles: explain whether they are consistent, highlight any discrepancies (for example, between a Summary Sheet total and individual BOQ worksheet totals, between template/OSI headers and BOQ detail sheets, or between LOP drawings and BOQ quantities), and clearly call out any missing information.
+- NEVER assume or leak data from other branches, other packages, or unlinked manual editions.`;
+  } else if (input.mode === "compare_banks" && input.compareBankName) {
     isolationRule = `CROSS-BANK COMPARISON MODE (EXPLICITLY REQUESTED BY USER):
 - You are comparing "${input.primaryBankName}" vs "${input.compareBankName}".
 - Clearly label every single fact, requirement, and citation with its exact bank name, document title, and edition.
@@ -523,8 +552,10 @@ function buildRagPromptPayload(input: RagGenerationInput) {
   const systemPromptRules = `MANDATORY GROUNDING, EDITION & BOQ ACCURACY RULES (NON-NEGOTIABLE):
 1. Answer ONLY from the <BANK_DOCUMENT_EVIDENCE> and <STRUCTURED_BOQ_ITEMS> data provided below (and any attached official PDF page images).
 2. NEVER invent bank policies, dimensions, fees, material codes, BOQ quantities, units, rates, totals, or technical specifications.
-3. ALWAYS cite exact Source Document Title, Edition / Version #, PDF Page Number (e.g., PDF Page: 7), and Section heading wherever available.
-4. If multiple documents, editions, or pages support the answer, cite EVERY relevant document, edition, and page number clearly.
+3. ALWAYS cite exact Source Document Title and Edition / Version #, and STRICTLY DISTINGUISH Excel worksheet citations from PDF page citations:
+   - For PDF documents (manuals, LOP drawings, PDF BOQs): cite as \`PDF: <Document Title> · PDF Page: <number>\` (plus Sheet Code / Section heading if shown, e.g. \`ID-001\`).
+   - For Excel workbooks (.xls / .xlsx BOQs): cite as \`Excel Workbook: <Document Title> · Worksheet: "<exact worksheet name>"\` (plus \`Row <n>\` / \`Item <no>\` wherever available). NEVER call an Excel worksheet a "PDF Page".
+4. If multiple documents, worksheets, editions, or pages support the answer, cite EVERY relevant document, worksheet/page, and package role (BOQ / Manual / LOP) clearly.
 5. If the requested information is NOT present in the provided document evidence, clearly and honestly state that this information is not available in the selected ${input.primaryBankName} document(s). Do NOT guess or use outside general banking knowledge.
 6. If a BOQ quantity, rate, or total is missing or null in the source table, state explicitly that it is not specified in the uploaded BOQ — NEVER estimate or fabricate numbers. When computing sums or totals from BOQ items, compute ONLY from the exact numeric values present and show the itemized breakdown clearly.
 7. If any information on a drawing or scanned page is partially unreadable or missing measurements, clearly explain that limitation instead of fabricating numbers.
@@ -546,15 +577,20 @@ ${systemPromptRules}`;
       : `<BANK_DOCUMENT_EVIDENCE>\n${input.evidence
           .map((e, idx) => {
             const c = e.citation;
+            const isExcel = c.sourceType === "excel_sheet";
+            const locLine = isExcel
+              ? `Source Format: Excel Workbook (${(c.sourceFormat || "xls").toUpperCase()}) | Worksheet: "${c.worksheetName || c.sectionTitle || `Sheet ${c.pageNumber}`}" (Sheet #${c.pageNumber})`
+              : `Source Format: PDF | PDF Page: ${c.pageNumber}${c.pageLabel ? ` (Sheet Code: ${c.pageLabel})` : ""}`;
             return [
               `--- EVIDENCE #${idx + 1} ---`,
               `Bank: ${c.bankName}`,
+              c.docRole ? `Package Role: ${c.docRole.toUpperCase()}` : null,
               `Document: ${c.documentTitle} | Edition: ${c.edition}${
                 c.versionNumber ? ` (Version ${c.versionNumber})` : ""
               }${c.lifecycleStatus ? ` [${c.lifecycleStatus.toUpperCase()}]` : ""}`,
               c.category ? `Category: ${c.category}` : null,
               c.publicationDate ? `Publication Date: ${c.publicationDate}` : null,
-              `PDF Page: ${c.pageNumber}${c.pageLabel ? ` (Sheet Code: ${c.pageLabel})` : ""}`,
+              locLine,
               `Section: ${c.sectionTitle || "Not specified"}`,
               `Extraction: ${c.extractionMethod}${c.hasVisualContent ? " [Contains Visual/Drawing Content]" : ""}`,
               e.visionSummary ? `Visual Summary: ${e.visionSummary}` : null,
@@ -568,11 +604,16 @@ ${systemPromptRules}`;
   const boqBlock =
     input.boqItems && input.boqItems.length > 0
       ? `\n\n<STRUCTURED_BOQ_ITEMS>\n${input.boqItems
+          .slice(0, 95)
           .map((item, idx) => {
             const qty = item.quantity !== null ? String(item.quantity) : "N/A";
             const rate = item.rate !== null ? String(item.rate) : "N/A";
             const total = item.total !== null ? String(item.total) : "N/A";
-            return `#${idx + 1} | Doc: ${item.documentTitle || "BOQ"} (${item.edition || ""}) | PDF Page: ${item.pageNumber} | Item: ${item.itemNo || "—"} | Section: ${item.sectionHeading || "—"} | Desc: ${item.description} | Unit: ${item.unit || "—"} | Qty: ${qty} | Rate: ${rate} | Total: ${total}`;
+            const loc = item.worksheetName
+              ? `Worksheet: "${item.worksheetName}"${item.sourceRowNumber ? ` Row ${item.sourceRowNumber}` : ""}`
+              : `PDF Page: ${item.pageNumber}`;
+            const kind = item.rowType && item.rowType !== "item" ? ` [${item.rowType.toUpperCase()}]` : "";
+            return `#${idx + 1}${kind} | Doc: ${item.documentTitle || "BOQ"} (${item.edition || ""}) | ${loc} | Item: ${item.itemNo || "—"} | Section: ${item.sectionHeading || "—"} | Desc: ${item.description} | Unit: ${item.unit || "—"} | Qty: ${qty} | Rate: ${rate} | Total: ${total}`;
           })
           .join("\n")}\n</STRUCTURED_BOQ_ITEMS>`
       : "";

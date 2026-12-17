@@ -1,19 +1,34 @@
 import { NextRequest, NextResponse } from "next/server";
+import { UUID_REGEX } from "@/lib/access-control";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
-import type { Citation } from "@/types/botbuddy";
+import type { Citation, ConversationMode } from "@/types/botbuddy";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id } = await context.params;
+  if (!UUID_REGEX.test(id)) {
+    return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
+  }
+
+  // Branch users can ONLY inspect their own conversations; Super Admin can audit any branch conversation
+  const ownerFilter = auth.isSuperAdmin ? "TRUE" : "c.user_id = $2";
+  const params: unknown[] = auth.isSuperAdmin ? [id] : [id, auth.user.id];
 
   const convRes = await query<{
     id: string;
     user_id: string;
+    username: string | null;
+    user_full_name: string | null;
+    branch_id: string | null;
+    branch_name: string | null;
+    branch_code: string | null;
+    package_id: string | null;
+    package_title: string | null;
     bank_id: string | null;
     bank_name: string | null;
     compare_bank_id: string | null;
@@ -22,7 +37,7 @@ export async function GET(
     document_title: string | null;
     compare_document_id: string | null;
     compare_document_title: string | null;
-    mode: "single_bank" | "single_document" | "compare_documents" | "compare_banks";
+    mode: ConversationMode;
     title: string;
     language: "en" | "ur";
     created_at: Date;
@@ -30,17 +45,25 @@ export async function GET(
   }>(
     `SELECT
       c.*,
+      u.username,
+      u.full_name AS user_full_name,
+      br.name AS branch_name,
+      br.branch_code,
+      pk.title AS package_title,
       b.name AS bank_name,
       cb.name AS compare_bank_name,
       d.title AS document_title,
       cd.title AS compare_document_title
      FROM botbuddy_conversations c
+     LEFT JOIN botbuddy_users u ON u.id = c.user_id
+     LEFT JOIN botbuddy_branches br ON br.id = c.branch_id
+     LEFT JOIN botbuddy_document_packages pk ON pk.id = c.package_id
      LEFT JOIN botbuddy_banks b ON b.id = c.bank_id
      LEFT JOIN botbuddy_banks cb ON cb.id = c.compare_bank_id
      LEFT JOIN botbuddy_documents d ON d.id = c.document_id
      LEFT JOIN botbuddy_documents cd ON cd.id = c.compare_document_id
-     WHERE c.id = $1 AND c.user_id = $2`,
-    [id, auth.user.id]
+     WHERE c.id = $1 AND ${ownerFilter}`,
+    params
   );
 
   if (convRes.rows.length === 0) {
@@ -59,9 +82,9 @@ export async function GET(
   }>(
     `SELECT id, conversation_id, role, content, language, citations, metadata, created_at
      FROM botbuddy_messages
-     WHERE conversation_id = $1 AND user_id = $2
+     WHERE conversation_id = $1
      ORDER BY created_at ASC`,
-    [id, auth.user.id]
+    [id]
   );
 
   const c = convRes.rows[0];
@@ -69,6 +92,13 @@ export async function GET(
     conversation: {
       id: c.id,
       userId: c.user_id,
+      username: c.username,
+      userFullName: c.user_full_name,
+      branchId: c.branch_id,
+      branchName: c.branch_name,
+      branchCode: c.branch_code,
+      packageId: c.package_id,
+      packageTitle: c.package_title,
       bankId: c.bank_id,
       bankName: c.bank_name,
       compareBankId: c.compare_bank_id,
@@ -100,27 +130,34 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id } = await context.params;
+  if (!UUID_REGEX.test(id)) {
+    return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
+  }
+
+  const check = await query<{ id: string }>(
+    auth.isSuperAdmin
+      ? "SELECT id FROM botbuddy_conversations WHERE id = $1"
+      : "SELECT id FROM botbuddy_conversations WHERE id = $1 AND user_id = $2",
+    auth.isSuperAdmin ? [id] : [id, auth.user.id]
+  );
+  if (check.rows.length === 0) {
+    return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
+  }
 
   const body = await req.json().catch(() => ({}));
   if (body.clearMessages === true) {
-    await query(
-      "DELETE FROM botbuddy_messages WHERE conversation_id = $1 AND user_id = $2",
-      [id, auth.user.id]
-    );
-    await query(
-      "UPDATE botbuddy_conversations SET updated_at = NOW() WHERE id = $1 AND user_id = $2",
-      [id, auth.user.id]
-    );
+    await query("DELETE FROM botbuddy_messages WHERE conversation_id = $1", [id]);
+    await query("UPDATE botbuddy_conversations SET updated_at = NOW() WHERE id = $1", [id]);
     return NextResponse.json({ cleared: true });
   }
 
   if (typeof body.title === "string" && body.title.trim()) {
     await query(
-      "UPDATE botbuddy_conversations SET title = $1, updated_at = NOW() WHERE id = $2 AND user_id = $3",
-      [body.title.trim().slice(0, 200), id, auth.user.id]
+      "UPDATE botbuddy_conversations SET title = $1, updated_at = NOW() WHERE id = $2",
+      [body.title.trim().slice(0, 200), id]
     );
     return NextResponse.json({ updated: true });
   }
@@ -129,16 +166,21 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id } = await context.params;
+  if (!UUID_REGEX.test(id)) {
+    return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
+  }
 
   const res = await query<{ id: string }>(
-    "DELETE FROM botbuddy_conversations WHERE id = $1 AND user_id = $2 RETURNING id",
-    [id, auth.user.id]
+    auth.isSuperAdmin
+      ? "DELETE FROM botbuddy_conversations WHERE id = $1 RETURNING id"
+      : "DELETE FROM botbuddy_conversations WHERE id = $1 AND user_id = $2 RETURNING id",
+    auth.isSuperAdmin ? [id] : [id, auth.user.id]
   );
   if (res.rows.length === 0) {
     return NextResponse.json({ error: "Conversation not found." }, { status: 404 });

@@ -1,25 +1,31 @@
 import { get, head } from "@vercel/blob";
 import { NextRequest, NextResponse } from "next/server";
+import { canUserAccessDocument } from "@/lib/access-control";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
 
 export async function HEAD(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id } = await context.params;
+
+  if (!(await canUserAccessDocument(auth.user, auth.orgOwnerId, id))) {
+    return new NextResponse(null, { status: 404 });
+  }
 
   const docRes = await query<{
     storage_key: string | null;
     file_size_bytes: string;
     original_filename: string;
+    mime_type: string | null;
   }>(
-    `SELECT storage_key, file_size_bytes, original_filename
+    `SELECT storage_key, file_size_bytes, original_filename, mime_type
      FROM botbuddy_documents
      WHERE id = $1 AND user_id = $2`,
-    [id, auth.user.id]
+    [id, auth.orgOwnerId]
   );
 
   if (docRes.rows.length === 0 || !docRes.rows[0].storage_key) {
@@ -37,7 +43,7 @@ export async function HEAD(
   return new NextResponse(null, {
     status: 200,
     headers: {
-      "Content-Type": "application/pdf",
+      "Content-Type": docRes.rows[0].mime_type || "application/pdf",
       "Content-Length": String(size),
       "Accept-Ranges": "bytes",
       "Cache-Control": "private, max-age=300",
@@ -49,19 +55,25 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id } = await context.params;
+
+  if (!(await canUserAccessDocument(auth.user, auth.orgOwnerId, id))) {
+    return NextResponse.json({ error: "Document not found." }, { status: 404 });
+  }
 
   const docRes = await query<{
     storage_key: string | null;
     original_filename: string;
     file_size_bytes: string;
+    mime_type: string | null;
+    source_format: string | null;
   }>(
-    `SELECT storage_key, original_filename, file_size_bytes
+    `SELECT storage_key, original_filename, file_size_bytes, mime_type, source_format
      FROM botbuddy_documents
      WHERE id = $1 AND user_id = $2`,
-    [id, auth.user.id]
+    [id, auth.orgOwnerId]
   );
 
   if (docRes.rows.length === 0) {
@@ -71,14 +83,16 @@ export async function GET(
   const storageKey = docRes.rows[0].storage_key;
   if (!storageKey) {
     return NextResponse.json(
-      { error: "PDF binary is not attached to this document." },
+      { error: "Source file binary is not attached to this document." },
       { status: 404 }
     );
   }
 
   try {
     const rangeHeader = req.headers.get("range");
-    const download = new URL(req.url).searchParams.get("download") === "1";
+    const isExcel =
+      docRes.rows[0].source_format === "xls" || docRes.rows[0].source_format === "xlsx";
+    const download = new URL(req.url).searchParams.get("download") === "1" || isExcel;
 
     const result = await get(storageKey, {
       access: "private",
@@ -90,7 +104,7 @@ export async function GET(
     }
 
     const responseHeaders = new Headers();
-    responseHeaders.set("Content-Type", "application/pdf");
+    responseHeaders.set("Content-Type", docRes.rows[0].mime_type || "application/pdf");
     responseHeaders.set("Accept-Ranges", "bytes");
     responseHeaders.set("Cache-Control", "private, max-age=300");
 
@@ -102,9 +116,7 @@ export async function GET(
 
     const contentRange = result.headers.get("content-range");
     const contentLength = result.headers.get("content-length");
-    if (contentRange) {
-      responseHeaders.set("Content-Range", contentRange);
-    }
+    if (contentRange) responseHeaders.set("Content-Range", contentRange);
     if (contentLength) {
       responseHeaders.set("Content-Length", contentLength);
     } else if (result.blob?.size) {
@@ -114,7 +126,7 @@ export async function GET(
     const status = contentRange ? 206 : 200;
     return new NextResponse(result.stream, { status, headers: responseHeaders });
   } catch (err) {
-    console.error("Private PDF stream error:", err instanceof Error ? err.message : "unknown");
-    return NextResponse.json({ error: "Unable to stream private PDF." }, { status: 502 });
+    console.error("Private file stream error:", err instanceof Error ? err.message : "unknown");
+    return NextResponse.json({ error: "Unable to stream private document." }, { status: 502 });
   }
 }

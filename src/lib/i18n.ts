@@ -4,6 +4,8 @@ export interface UiCopy {
   appName: string;
   tagline: string;
   nav: {
+    admin: string;
+    packages: string;
     dashboard: string;
     banks: string;
     documents: string;
@@ -142,12 +144,16 @@ export interface UiCopy {
     selectBank: string;
     selectDocument: string;
     allBankDocuments: string;
+    modePackageLinked: string;
     modeLatestVersion: string;
     modeSingleBank: string;
     modeSingleDoc: string;
     modeCompareDocs: string;
     modeCompareBoqManual: string;
     modeCompareBanks: string;
+    selectPackage: string;
+    branchLockedBadge: string;
+    openSheet: string;
     compareBankLabel: string;
     compareDocLabel: string;
     boqDocLabel: string;
@@ -228,6 +234,8 @@ export const UI_COPY: Record<Language, UiCopy> = {
     appName: "BOTBUDDY",
     tagline: "Multi-Bank AI Document Assistant",
     nav: {
+      admin: "Admin Dashboard",
+      packages: "Packages",
       dashboard: "Dashboard",
       banks: "My Banks",
       documents: "My Documents",
@@ -330,8 +338,8 @@ export const UI_COPY: Record<Language, UiCopy> = {
       reprocessDoc: "Re-index",
       visionBoost: "Deep Vision OCR",
       duplicateDetected: "Duplicate PDF detected for this bank (matching SHA-256 hash).",
-      readOnlyLibraryTitle: "Approved Bank Documents (Read-Only)",
-      readOnlyLibraryDesc: "Browse manuals, BOQs, specifications, and archived editions. Permanent document uploads are restricted to the workspace owner.",
+      readOnlyLibraryTitle: "Assigned Branch Documents (Read-Only)",
+      readOnlyLibraryDesc: "View and search the manuals, BOQs, and LOP drawings approved for your branch. Only Super Admin can upload, edit, archive, or delete documents.",
       ownerAccessToggle: "Owner Ingestion Key",
       ownerKeyPlaceholder: "Enter OWNER_INGEST_KEY to upload or archive documents",
       unlockOwnerBtn: "Unlock Owner Ingestion",
@@ -340,9 +348,9 @@ export const UI_COPY: Record<Language, UiCopy> = {
       tabMultiPdf: "Multiple PDF Upload",
       tabMultiBoq: "Multiple BOQ Upload",
       dropMultipleHint: "Drag & drop multiple PDFs here or click to browse (manuals, specs, drawings, BOQs — up to 250 MB each)",
-      dropMultipleBoqHint: "Drag & drop multiple BOQ PDFs here (digital or scanned — extracts Item No, Description, Unit, Qty, Rate & Total)",
-      chooseMultiplePdfs: "Select Multiple PDF Files",
-      chooseMultipleBoqs: "Select Multiple BOQ PDFs",
+      dropMultipleBoqHint: "Drag & drop multiple BOQ files here (.pdf, .xls, or .xlsx — native Excel worksheets + scanned PDF Vision OCR supported)",
+      chooseMultiplePdfs: "Select Multiple PDF / Excel Files",
+      chooseMultipleBoqs: "Select Multiple BOQ Files (.pdf / .xls / .xlsx)",
       pendingQueueTitle: "Pending Upload Queue",
       startBatchUpload: "Upload All Pending Files",
       retryFailed: "Retry Failed",
@@ -366,12 +374,16 @@ export const UI_COPY: Record<Language, UiCopy> = {
       selectBank: "Selected Bank",
       selectDocument: "Document / Edition",
       allBankDocuments: "All Approved Bank Docs",
+      modePackageLinked: "Linked Package",
       modeLatestVersion: "Latest Version",
       modeSingleBank: "All Bank Docs",
       modeSingleDoc: "Specific Edition",
       modeCompareDocs: "Compare Versions",
       modeCompareBoqManual: "BOQ vs Manual",
       modeCompareBanks: "Cross-Bank",
+      selectPackage: "Select Branch Package",
+      branchLockedBadge: "Branch Isolated",
+      openSheet: "Open Sheet",
       compareBankLabel: "Compare With Bank",
       compareDocLabel: "Compare With Edition",
       boqDocLabel: "Select BOQ Document",
@@ -455,6 +467,8 @@ export const UI_COPY: Record<Language, UiCopy> = {
     appName: "BOTBUDDY",
     tagline: "Multi-Bank AI Document Assistant",
     nav: {
+      admin: "Admin Dashboard",
+      packages: "Packages",
       dashboard: "Dashboard",
       banks: "Mere Banks",
       documents: "Mere Documents",
@@ -557,8 +571,8 @@ export const UI_COPY: Record<Language, UiCopy> = {
       reprocessDoc: "Dobara Index Karein",
       visionBoost: "Deep Vision OCR",
       duplicateDetected: "Yeh PDF is bank mein pehle se mojood hai (SHA-256 hash match).",
-      readOnlyLibraryTitle: "Approved Bank Documents (Read-Only)",
-      readOnlyLibraryDesc: "Tamam manuals, BOQs, specs aur archived editions dekhein aur search karein. Naye official documents sirf owner upload kar sakta hai.",
+      readOnlyLibraryTitle: "Aap ki Branch ke Documents (Read-Only)",
+      readOnlyLibraryDesc: "Sirf aap ki branch ke approved manuals, BOQs aur LOP drawings dekhein aur search karein. Upload ya delete karne ka ikhtiyar sirf Super Admin ke paas hai.",
       ownerAccessToggle: "Owner Ingestion Key",
       ownerKeyPlaceholder: "Upload ya archive karne ke liye OWNER_INGEST_KEY darj karein",
       unlockOwnerBtn: "Owner Ingestion Unlock Karein",
@@ -567,9 +581,9 @@ export const UI_COPY: Record<Language, UiCopy> = {
       tabMultiPdf: "Multiple PDF Upload",
       tabMultiBoq: "Multiple BOQ Upload",
       dropMultipleHint: "Ek saath kayi PDFs drag & drop karein ya click karke select karein (manuals, specs, drawings, BOQs — har file 250 MB tak)",
-      dropMultipleBoqHint: "Ek saath kayi BOQ PDFs drag & drop karein (digital ya scanned — Item No, Description, Unit, Qty, Rate aur Total extract hoga)",
-      chooseMultiplePdfs: "Ek Saath Kayi PDF Files Select Karein",
-      chooseMultipleBoqs: "Ek Saath Kayi BOQ PDFs Select Karein",
+      dropMultipleBoqHint: "Ek saath kayi BOQ files (.pdf, .xls, ya .xlsx) drag & drop karein — native Excel worksheets aur scanned PDF Vision OCR dono supported hain",
+      chooseMultiplePdfs: "Ek Saath Kayi PDF / Excel Files Select Karein",
+      chooseMultipleBoqs: "Ek Saath Kayi BOQ Files Select Karein (.pdf / .xls / .xlsx)",
       pendingQueueTitle: "Upload Queue (Pending Files)",
       startBatchUpload: "Tamam Pending Files Upload Karein",
       retryFailed: "Failed Dobara Try Karein",
@@ -593,12 +607,16 @@ export const UI_COPY: Record<Language, UiCopy> = {
       selectBank: "Selected Bank",
       selectDocument: "Document / Edition",
       allBankDocuments: "Bank ke Tamam Approved Docs",
+      modePackageLinked: "Linked Package",
       modeLatestVersion: "Latest Version",
       modeSingleBank: "Tamam Bank Docs",
       modeSingleDoc: "Khas Edition",
       modeCompareDocs: "Versions Compare",
       modeCompareBoqManual: "BOQ vs Manual",
       modeCompareBanks: "Cross-Bank",
+      selectPackage: "Branch Package Select Karein",
+      branchLockedBadge: "Branch Isolated",
+      openSheet: "Sheet Kholein",
       compareBankLabel: "Doosra Bank Select Karein",
       compareDocLabel: "Doosra Edition Select Karein",
       boqDocLabel: "BOQ Document Select Karein",

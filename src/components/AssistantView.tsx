@@ -13,11 +13,14 @@ import {
   ExternalLink,
   Eye,
   FileAudio,
+  FileSpreadsheet,
   FileText,
   FileUp,
+  FolderKanban,
   GitCompare,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Mic,
   Paperclip,
   Plus,
@@ -48,14 +51,20 @@ import type {
   Citation,
   ConversationMode,
   ConversationRecord,
+  DocumentPackageRecord,
   DocumentRecord,
   Language,
   MessageRecord,
+  UserRole,
 } from "@/types/botbuddy";
 
 interface AssistantViewProps {
   userId: string;
+  userRole: UserRole;
+  branchLabel?: string | null;
   banks: BankRecord[];
+  packages?: DocumentPackageRecord[];
+  initialPackageId?: string | null;
   documents: DocumentRecord[];
   language: Language;
   isOwner: boolean;
@@ -74,6 +83,7 @@ interface AssistantViewProps {
     bankName?: string;
     page?: number;
   }) => void;
+  onOpenDetails?: (docId: string, sheet?: number) => void;
 }
 
 function formatDocOptionLabel(d: DocumentRecord): string {
@@ -90,7 +100,11 @@ function formatSeconds(sec: number): string {
 
 export function AssistantView({
   userId,
+  userRole,
+  branchLabel,
   banks,
+  packages = [],
+  initialPackageId,
   documents,
   language,
   isOwner,
@@ -104,7 +118,9 @@ export function AssistantView({
   onConversationActivity,
   onRefreshWorkspace,
   onOpenViewer,
+  onOpenDetails,
 }: AssistantViewProps) {
+  const isBranchUser = userRole === "branch_user";
   const t = UI_COPY[language].assistant;
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -118,8 +134,14 @@ export function AssistantView({
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const cancelRecordingFlagRef = useRef<boolean>(false);
 
-  const [mode, setMode] = useState<ConversationMode>(
-    activeConversation?.mode || "latest_version"
+  const defaultMode: ConversationMode =
+    activeConversation?.mode ||
+    (initialPackageId || (isBranchUser && packages.length > 0)
+      ? "package_linked"
+      : "latest_version");
+  const [mode, setMode] = useState<ConversationMode>(defaultMode);
+  const [selectedPackageId, setSelectedPackageId] = useState<string>(
+    activeConversation?.packageId || initialPackageId || packages[0]?.id || ""
   );
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [selectedDocId, setSelectedDocId] = useState<string>(
@@ -159,7 +181,20 @@ export function AssistantView({
   const [uploadProgress, setUploadProgress] = useState<PdfUploadProgress | null>(null);
   const [uploadSuccessMsg, setUploadSuccessMsg] = useState<string | null>(null);
 
-  const currentBankId = activeBankId || banks[0]?.id || "";
+  const effectivePackageId = useMemo(() => {
+    if (selectedPackageId && packages.some((p) => p.id === selectedPackageId)) {
+      return selectedPackageId;
+    }
+    return packages[0]?.id || "";
+  }, [selectedPackageId, packages]);
+  const effectivePackage =
+    packages.find((p) => p.id === effectivePackageId) || null;
+
+  const currentBankId =
+    (mode === "package_linked" && effectivePackage?.bankId) ||
+    activeBankId ||
+    banks[0]?.id ||
+    "";
   const currentBank = banks.find((b) => b.id === currentBankId) || null;
 
   const bankDocs = useMemo(
@@ -465,7 +500,12 @@ export function AssistantView({
     }
   ) {
     const trimmed = questionText.trim();
-    if (!trimmed || !currentBankId || sending) return;
+    if (!trimmed || (!currentBankId && !effectivePackageId) || sending) return;
+
+    if (mode === "package_linked" && !effectivePackageId) {
+      setError("Please select an assigned branch document package first.");
+      return;
+    }
 
     if (mode === "compare_banks" && !effectiveCompareBankId) {
       setError("Please select a second bank to compare.");
@@ -525,8 +565,9 @@ export function AssistantView({
         },
         body: JSON.stringify({
           conversationId: activeConversation?.id || null,
-          bankId: currentBankId,
-          compareBankId: mode === "compare_banks" ? effectiveCompareBankId : null,
+          bankId: currentBankId || null,
+          packageId: mode === "package_linked" ? effectivePackageId || null : null,
+          compareBankId: !isBranchUser && mode === "compare_banks" ? effectiveCompareBankId : null,
           documentId:
             mode === "compare_boq_manual"
               ? effectiveSelectedBoqIds[0] || null
@@ -764,7 +805,7 @@ export function AssistantView({
   }
 
   async function handleInspectCitationVisually(citation: Citation, relatedQuestion: string) {
-    const key = `${citation.documentId}:${citation.pageNumber}`;
+    const key = `${citation.documentId}:${citation.sourceType || "pdf"}:${citation.pageNumber}`;
     setInspectingCitationKey(key);
     setError(null);
     try {
@@ -824,28 +865,44 @@ export function AssistantView({
               className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
                 mode === "compare_banks"
                   ? "bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30"
+                  : isBranchUser
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
                   : "bg-teal-500/15 text-teal-600 dark:text-teal-300 border-teal-500/30"
               }`}
             >
               {mode === "compare_banks" ? (
                 <GitCompare className="h-3.5 w-3.5" />
+              ) : isBranchUser ? (
+                <Lock className="h-3.5 w-3.5" />
               ) : (
                 <ShieldCheck className="h-3.5 w-3.5" />
               )}
-              {mode === "compare_banks" ? t.crossBankBadge : t.isolatedBadge}
+              {mode === "compare_banks"
+                ? t.crossBankBadge
+                : isBranchUser && branchLabel
+                ? branchLabel
+                : t.isolatedBadge}
             </span>
 
             {/* Horizontal scrollable mode pills for mobile + desktop */}
             <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px] overflow-x-auto max-w-full">
-              {(
-                [
-                  ["latest_version", t.modeLatestVersion],
-                  ["single_bank", t.modeSingleBank],
-                  ["single_document", t.modeSingleDoc],
-                  ["compare_documents", t.modeCompareDocs],
-                  ["compare_boq_manual", t.modeCompareBoqManual],
-                  ["compare_banks", t.modeCompareBanks],
-                ] as Array<[ConversationMode, string]>
+              {(isBranchUser
+                ? ([
+                    ["package_linked", t.modePackageLinked],
+                    ["single_bank", "All Branch Docs"],
+                    ["single_document", t.modeSingleDoc],
+                    ["compare_documents", t.modeCompareDocs],
+                    ["compare_boq_manual", t.modeCompareBoqManual],
+                  ] as Array<[ConversationMode, string]>)
+                : ([
+                    ["package_linked", t.modePackageLinked],
+                    ["latest_version", t.modeLatestVersion],
+                    ["single_bank", t.modeSingleBank],
+                    ["single_document", t.modeSingleDoc],
+                    ["compare_documents", t.modeCompareDocs],
+                    ["compare_boq_manual", t.modeCompareBoqManual],
+                    ["compare_banks", t.modeCompareBanks],
+                  ] as Array<[ConversationMode, string]>)
               ).map(([m, label]) => (
                 <button
                   key={m}
@@ -938,27 +995,59 @@ export function AssistantView({
           </div>
         </div>
 
-        {/* Selectors Row: Bank + Version/Edition/BOQ + Category Filter */}
+        {/* Selectors Row: Locked Branch / Bank + Package / Version / BOQ */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-          <div>
-            <label className="sr-only">{t.selectBank}</label>
-            <select
-              value={currentBankId}
-              onChange={(e) => {
-                onActiveBankChange(e.target.value);
-                onConversationChange(null);
-                onMessagesChange([]);
-              }}
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
-            >
-              {banks.length === 0 && <option value="">No bank created yet</option>}
-              {banks.map((b) => (
-                <option key={b.id} value={b.id}>
-                  Bank: {b.name} ({b.documentCount || 0} docs)
-                </option>
-              ))}
-            </select>
-          </div>
+          {isBranchUser ? (
+            <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-2 truncate">
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{branchLabel || currentBank?.name || "Assigned Branch"}</span>
+            </div>
+          ) : (
+            <div>
+              <label className="sr-only">{t.selectBank}</label>
+              <select
+                value={currentBankId}
+                onChange={(e) => {
+                  onActiveBankChange(e.target.value);
+                  onConversationChange(null);
+                  onMessagesChange([]);
+                }}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
+              >
+                {banks.length === 0 && <option value="">No bank created yet</option>}
+                {banks.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    Bank: {b.name} ({b.documentCount || 0} docs)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {mode === "package_linked" && (
+            <div className="sm:col-span-1 lg:col-span-2 flex items-center gap-2">
+              <FolderKanban className="h-4 w-4 text-teal-500 shrink-0 hidden sm:block" />
+              <select
+                value={effectivePackageId}
+                onChange={(e) => {
+                  setSelectedPackageId(e.target.value);
+                  setError(null);
+                }}
+                aria-label={t.selectPackage}
+                className="flex-1 rounded-xl border border-teal-500/40 bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
+              >
+                {packages.length === 0 && (
+                  <option value="">No active branch package assigned</option>
+                )}
+                {packages.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    Package: {p.title} ({p.branchCode} · {p.boqCount} BOQ · {p.lopCount} LOP ·{" "}
+                    {p.manualDocumentId ? "Manual Linked" : "No Manual"})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {(mode === "latest_version" || mode === "single_bank") && (
             <div className="flex items-center gap-1 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-[11px] sm:col-span-1 lg:col-span-2">
@@ -1368,8 +1457,9 @@ export function AssistantView({
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {msg.citations.slice(0, 6).map((c) => {
-                            const citKey = `${c.documentId}:${c.pageNumber}`;
+                          {msg.citations.slice(0, 8).map((c) => {
+                            const isExcel = c.sourceType === "excel_sheet";
+                            const citKey = `${c.documentId}:${c.sourceType || "pdf"}:${c.pageNumber}`;
                             const isInspecting = inspectingCitationKey === citKey;
 
                             return (
@@ -1379,11 +1469,26 @@ export function AssistantView({
                               >
                                 <div>
                                   <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                                    <div className="flex items-center gap-1.5 min-w-0">
+                                    <div className="flex items-center gap-1 min-w-0 flex-wrap">
                                       <span className="font-bold text-teal-600 dark:text-teal-300 truncate">
                                         {c.bankName}
                                       </span>
-                                      {c.lifecycleStatus && (
+                                      {c.docRole && (
+                                        <span
+                                          className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase shrink-0 ${
+                                            c.docRole === "boq"
+                                              ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                                              : c.docRole === "lop"
+                                              ? "bg-sky-500/20 text-sky-700 dark:text-sky-300"
+                                              : c.docRole === "manual"
+                                              ? "bg-teal-500/20 text-teal-700 dark:text-teal-300"
+                                              : "bg-indigo-500/20 text-indigo-700 dark:text-indigo-300"
+                                          }`}
+                                        >
+                                          {c.docRole}
+                                        </span>
+                                      )}
+                                      {c.lifecycleStatus && !c.docRole && (
                                         <span
                                           className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase shrink-0 ${
                                             c.lifecycleStatus === "latest"
@@ -1394,45 +1499,68 @@ export function AssistantView({
                                           {c.lifecycleStatus}
                                         </span>
                                       )}
-                                      {c.category === "boq" && (
+                                      {!c.docRole && c.category === "boq" && (
                                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-amber-500/15 text-amber-600 dark:text-amber-300 shrink-0">
                                           BOQ
                                         </span>
                                       )}
                                     </div>
-                                    <span className="font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
-                                      PDF p.{c.pageNumber}
-                                      {c.pageLabel ? ` (${c.pageLabel})` : ""}
+                                    <span
+                                      className={`font-mono font-semibold px-1.5 py-0.5 rounded shrink-0 max-w-[170px] truncate ${
+                                        isExcel
+                                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                          : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                      }`}
+                                      title={
+                                        isExcel
+                                          ? `Excel Worksheet: ${c.worksheetName || `Sheet ${c.pageNumber}`}`
+                                          : `PDF Page ${c.pageNumber}`
+                                      }
+                                    >
+                                      {isExcel
+                                        ? `Sheet: ${c.worksheetName || `#${c.pageNumber}`}`
+                                        : `PDF p.${c.pageNumber}${c.pageLabel ? ` (${c.pageLabel})` : ""}`}
                                     </span>
                                   </div>
                                   <div className="text-xs font-semibold truncate mt-1">
                                     {c.documentTitle}
                                   </div>
                                   <div className="text-[11px] text-[var(--text-secondary)] truncate">
-                                    {c.edition}
-                                    {c.versionNumber ? ` · v${c.versionNumber}` : ""}
-                                    {c.sectionTitle ? ` · ${c.sectionTitle}` : ""}
+                                    {isExcel
+                                      ? `Excel ${(c.sourceFormat || "xls").toUpperCase()} · Sheet #${c.pageNumber}`
+                                      : `${c.edition}${c.versionNumber ? ` · v${c.versionNumber}` : ""}${c.sectionTitle ? ` · ${c.sectionTitle}` : ""}`}
                                   </div>
                                 </div>
 
                                 <div className="flex items-center gap-1.5 flex-wrap pt-1">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onOpenViewer({
-                                        id: c.documentId,
-                                        title: c.documentTitle,
-                                        bankName: c.bankName,
-                                        page: c.pageNumber,
-                                      })
-                                    }
-                                    className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <FileText className="h-3 w-3" />
-                                    {t.openPage} {c.pageNumber}
-                                  </button>
+                                  {isExcel ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenDetails?.(c.documentId, c.pageNumber)}
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <FileSpreadsheet className="h-3 w-3" />
+                                      {t.openSheet}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenViewer({
+                                          id: c.documentId,
+                                          title: c.documentTitle,
+                                          bankName: c.bankName,
+                                          page: c.pageNumber,
+                                        })
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <FileText className="h-3 w-3" />
+                                      {t.openPage} {c.pageNumber}
+                                    </button>
+                                  )}
 
-                                  {c.thumbnailUrl && (
+                                  {!isExcel && c.thumbnailUrl && (
                                     <button
                                       type="button"
                                       onClick={() => setLightboxCitation(c)}
@@ -1443,7 +1571,7 @@ export function AssistantView({
                                     </button>
                                   )}
 
-                                  {c.hasVisualContent && relatedQuestion && (
+                                  {!isExcel && c.hasVisualContent && relatedQuestion && (
                                     <button
                                       type="button"
                                       disabled={isInspecting || sending}
@@ -1788,14 +1916,14 @@ export function AssistantView({
                 sendQuestion(input);
               }
             }}
-            disabled={!currentBankId || sending}
+            disabled={(!currentBankId && !effectivePackageId) || sending}
             placeholder={t.inputPlaceholder}
             className="flex-1 min-w-0 resize-none max-h-36 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 sm:px-3.5 py-2.5 text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
           />
 
           <button
             type="submit"
-            disabled={!input.trim() || !currentBankId || sending}
+            disabled={!input.trim() || (!currentBankId && !effectivePackageId) || sending}
             className="h-10 sm:h-11 px-3.5 sm:px-4 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center gap-1.5 shadow-md cursor-pointer transition shrink-0"
           >
             {sending ? (

@@ -1,21 +1,35 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { createSessionToken, setSessionCookie, verifyPassword } from "@/lib/auth";
+import { logAuditEvent } from "@/lib/audit";
+import {
+  createDbSession,
+  findUserForLogin,
+  getRequestIp,
+  setSessionCookie,
+  toPublicUserProfile,
+  verifyPassword,
+} from "@/lib/auth";
 import { query } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
 
-const loginSchema = z.object({
-  email: z.string().trim().email(),
-  password: z.string().min(1).max(128),
-});
+const loginSchema = z
+  .object({
+    identifier: z.string().trim().min(1).max(200).optional(),
+    username: z.string().trim().min(1).max(200).optional(),
+    email: z.string().trim().min(1).max(200).optional(),
+    password: z.string().min(1).max(200),
+  })
+  .refine((d) => Boolean(d.identifier || d.username || d.email), {
+    message: "Username or email is required.",
+  });
 
 export async function POST(req: NextRequest) {
+  const ip = getRequestIp(req);
   try {
-    const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-    const rl = checkRateLimit(`login:${ip}`, 25, 15 * 60_000);
+    const rl = checkRateLimit(`login:${ip}`, 20, 15 * 60_000);
     if (!rl.allowed) {
       return NextResponse.json(
-        { error: "Too many sign-in attempts. Please wait a few minutes." },
+        { error: "Too many sign-in attempts. Please wait 15 minutes and try again." },
         { status: 429 }
       );
     }
@@ -23,47 +37,87 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const parsed = loginSchema.safeParse(body);
     if (!parsed.success) {
-      return NextResponse.json({ error: "Please enter a valid email and password." }, { status: 400 });
+      return NextResponse.json(
+        { error: "Please enter a valid username/email and password." },
+        { status: 400 }
+      );
     }
 
-    const email = parsed.data.email.toLowerCase();
-    const res = await query<{
-      id: string;
-      email: string;
-      password_hash: string;
-      full_name: string;
-      preferred_language: "en" | "ur";
-      preferred_theme: "light" | "dark" | "system";
-      created_at: Date;
-    }>(
-      `SELECT id, email, password_hash, full_name, preferred_language, preferred_theme, created_at
-       FROM botbuddy_users
-       WHERE email = $1`,
-      [email]
-    );
+    const identifier = (
+      parsed.data.identifier ||
+      parsed.data.username ||
+      parsed.data.email ||
+      ""
+    )
+      .trim()
+      .toLowerCase();
 
-    if (res.rows.length === 0) {
-      return NextResponse.json({ error: "Invalid email or password." }, { status: 401 });
+    const userRow = await findUserForLogin(identifier);
+    if (!userRow) {
+      await logAuditEvent({
+        actorUsernameFallback: identifier,
+        action: "login_failed",
+        summary: `Failed login attempt for unknown username/email "${identifier}".`,
+        ipAddress: ip,
+      });
+      return NextResponse.json({ error: "Invalid username or password." }, { status: 401 });
     }
 
-    const row = res.rows[0];
-    const ok = await verifyPassword(parsed.data.password, row.password_hash);
+    const ok = await verifyPassword(parsed.data.password, userRow.password_hash);
     if (!ok) {
-      return NextResponse.json({ error: "Invalid email or password." }, { status: 401 });
+      await logAuditEvent({
+        actorUsernameFallback: userRow.username || userRow.email,
+        branchId: userRow.branch_id,
+        action: "login_failed",
+        targetType: "user",
+        targetId: userRow.id,
+        summary: `Failed login attempt (wrong password) for "${userRow.username || userRow.email}".`,
+        ipAddress: ip,
+      });
+      return NextResponse.json({ error: "Invalid username or password." }, { status: 401 });
     }
 
-    const token = await createSessionToken(row.id, row.email);
+    if (!userRow.is_active) {
+      return NextResponse.json(
+        { error: "This account has been deactivated. Contact Super Admin." },
+        { status: 403 }
+      );
+    }
+
+    if (
+      userRow.role === "branch_user" &&
+      (!userRow.branch_id || userRow.branch_status !== "active")
+    ) {
+      return NextResponse.json(
+        { error: "Your assigned branch is currently inactive. Contact Super Admin." },
+        { status: 403 }
+      );
+    }
+
+    const profile = toPublicUserProfile(userRow);
+    const { token, expiresAt } = await createDbSession({ user: profile, req });
     await setSessionCookie(token);
 
+    await query("UPDATE botbuddy_users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1", [
+      profile.id,
+    ]);
+
+    await logAuditEvent({
+      actor: profile,
+      action: profile.role === "super_admin" ? "admin_login" : "branch_login",
+      targetType: "user",
+      targetId: profile.id,
+      branchId: profile.branchId,
+      summary:
+        profile.role === "super_admin"
+          ? `Super Admin "${profile.username || profile.email}" signed in.`
+          : `Branch user "${profile.username || profile.email}" signed in to ${profile.branchName} (${profile.branchCode}).`,
+      ipAddress: ip,
+    });
+
     return NextResponse.json({
-      user: {
-        id: row.id,
-        email: row.email,
-        fullName: row.full_name,
-        preferredLanguage: row.preferred_language === "ur" ? "ur" : "en",
-        preferredTheme: row.preferred_theme || "dark",
-        createdAt: row.created_at.toISOString(),
-      },
+      user: { ...profile, lastLoginAt: new Date().toISOString() },
+      expiresAt: expiresAt.toISOString(),
     });
   } catch (err) {
     console.error("Login error:", err instanceof Error ? err.message : "unknown");

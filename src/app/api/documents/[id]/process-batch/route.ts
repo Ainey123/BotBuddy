@@ -2,7 +2,7 @@ import { put } from "@vercel/blob";
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAuth } from "@/lib/auth";
+import { requireSuperAdmin } from "@/lib/auth";
 import {
   detectBoqContent,
   extractBoqItemsFromText,
@@ -15,7 +15,6 @@ import {
   embedTexts,
   GeminiRateLimitError,
 } from "@/lib/gemini";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
 import { analyzePageCharacteristics, chunkPageContent } from "@/lib/pdf-heuristics";
 import { checkRateLimit } from "@/lib/rate-limit";
 import type { BoqItemRecord } from "@/types/botbuddy";
@@ -69,13 +68,11 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
   const { id: documentId } = await context.params;
 
-  const rl = checkRateLimit(`process-batch:${auth.user.id}`, 240, 10 * 60_000);
+  const rl = checkRateLimit(`process-batch:${auth.orgOwnerId}`, 240, 10 * 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Processing rate limit reached. Please pause briefly and retry." },
@@ -107,7 +104,7 @@ export async function POST(
        FROM botbuddy_documents d
        JOIN botbuddy_banks b ON b.id = d.bank_id
        WHERE d.id = $1 AND d.user_id = $2`,
-      [documentId, auth.user.id]
+      [documentId, auth.orgOwnerId]
     );
 
     if (docRes.rows.length === 0) {
@@ -130,7 +127,7 @@ export async function POST(
               thumbnail_storage_key, preview_storage_key
        FROM botbuddy_document_pages
        WHERE document_id = $1 AND user_id = $2 AND page_number = ANY($3::int[])`,
-      [doc.id, auth.user.id, pageNumbers]
+      [doc.id, auth.orgOwnerId, pageNumbers]
     );
     const existingPageMap = new Map(
       existingPagesRes.rows.map((r) => [r.page_number, r])
@@ -147,7 +144,7 @@ export async function POST(
       await Promise.all(
         parsed.data.pages.map(async (p) => {
           const existing = existingPageMap.get(p.pageNumber);
-          const basePath = `botbuddy/${auth.user.id}/${doc.bank_id}/${doc.id}/pages/p-${String(
+          const basePath = `botbuddy/${auth.orgOwnerId}/${doc.bank_id}/${doc.id}/pages/p-${String(
             p.pageNumber
           ).padStart(4, "0")}`;
 
@@ -310,7 +307,7 @@ export async function POST(
       if (isBoqDocOrPage) {
         await query(
           "DELETE FROM botbuddy_boq_items WHERE document_id = $1 AND page_number = $2 AND user_id = $3",
-          [doc.id, p.pageNumber, auth.user.id]
+          [doc.id, p.pageNumber, auth.orgOwnerId]
         );
         for (const item of pageBoqItems) {
           await query(
@@ -320,7 +317,7 @@ export async function POST(
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
             [
-              auth.user.id,
+              auth.orgOwnerId,
               doc.bank_id,
               doc.id,
               p.pageNumber,
@@ -393,7 +390,7 @@ export async function POST(
           END,
           updated_at = NOW()`,
         [
-          auth.user.id,
+          auth.orgOwnerId,
           doc.bank_id,
           doc.id,
           p.pageNumber,
@@ -417,7 +414,7 @@ export async function POST(
 
       await query(
         "DELETE FROM botbuddy_document_chunks WHERE document_id = $1 AND page_number = $2 AND user_id = $3",
-        [doc.id, p.pageNumber, auth.user.id]
+        [doc.id, p.pageNumber, auth.orgOwnerId]
       );
 
       const pageChunks = chunkPageContent({
@@ -455,7 +452,7 @@ export async function POST(
          FROM botbuddy_document_chunks c
          JOIN botbuddy_document_embeddings e ON e.chunk_id = c.id
          WHERE c.user_id = $1 AND e.model = $2 AND c.content_hash = ANY($3::text[])`,
-        [auth.user.id, EMBEDDING_MODEL, uniqueHashes]
+        [auth.orgOwnerId, EMBEDDING_MODEL, uniqueHashes]
       );
       const cachedMap = new Map(
         cachedRes.rows.map((r) => [r.content_hash, r.embedding_text])
@@ -493,7 +490,7 @@ export async function POST(
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
           RETURNING id`,
           [
-            auth.user.id,
+            auth.orgOwnerId,
             doc.bank_id,
             doc.id,
             ch.pageNumber,
@@ -511,7 +508,7 @@ export async function POST(
           )
           VALUES ($1, $2, $3, $4, $5, $6::vector)`,
           [
-            auth.user.id,
+            auth.orgOwnerId,
             doc.bank_id,
             doc.id,
             chunkRes.rows[0].id,

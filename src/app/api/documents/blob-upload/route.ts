@@ -1,8 +1,7 @@
 import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { NextRequest, NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/auth";
+import { getOrgOwnerId, getSessionUser } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { isOwnerRequest } from "@/lib/owner-guard";
 
 const MAX_PDF_BYTES = 260 * 1024 * 1024; // 260 MB
 
@@ -14,19 +13,15 @@ export async function POST(request: NextRequest) {
       body,
       request,
       onBeforeGenerateToken: async (pathname, clientPayload) => {
-        const user = await getSessionUser();
+        const user = await getSessionUser(request);
         if (!user) {
-          throw new Error("Unauthorized: workspace unavailable.");
+          throw new Error("Unauthorized: please sign in to upload documents.");
         }
-        if (
-          user.email === "workspace@botbuddy.local" &&
-          !(await isOwnerRequest(request))
-        ) {
-          throw new Error(
-            "Unauthorized: owner ingestion authorization is required to upload shared bank documents."
-          );
+        if (user.role !== "super_admin") {
+          throw new Error("Forbidden: only Super Admin can upload documents.");
         }
 
+        const orgOwnerId = await getOrgOwnerId();
         let bankId = "";
         let documentId = "";
         if (clientPayload) {
@@ -42,16 +37,15 @@ export async function POST(request: NextRequest) {
           }
         }
 
-        // Enforce strict user-namespaced private path prefix
-        const expectedPrefix = `botbuddy/${user.id}/`;
-        if (!pathname.startsWith(expectedPrefix)) {
+        const expectedPrefix = `botbuddy/${orgOwnerId}/`;
+        if (!pathname.startsWith(expectedPrefix) && !pathname.startsWith(`botbuddy/${user.id}/`)) {
           throw new Error("Invalid upload pathname scope.");
         }
 
         if (bankId) {
           const bankCheck = await query<{ id: string }>(
             "SELECT id FROM botbuddy_banks WHERE id = $1 AND user_id = $2",
-            [bankId, user.id]
+            [bankId, orgOwnerId]
           );
           if (bankCheck.rows.length === 0) {
             throw new Error("Bank access denied.");
@@ -63,7 +57,7 @@ export async function POST(request: NextRequest) {
           maximumSizeInBytes: MAX_PDF_BYTES,
           addRandomSuffix: true,
           tokenPayload: JSON.stringify({
-            userId: user.id,
+            userId: orgOwnerId,
             bankId,
             documentId,
           }),
@@ -96,7 +90,12 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(jsonResponse);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Blob upload authorization failed.";
-    const status = message.toLowerCase().includes("unauthorized") ? 401 : 400;
+    const lower = message.toLowerCase();
+    const status = lower.includes("forbidden")
+      ? 403
+      : lower.includes("unauthorized")
+      ? 401
+      : 400;
     return NextResponse.json({ error: message }, { status });
   }
 }

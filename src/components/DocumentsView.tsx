@@ -8,13 +8,12 @@ import {
   CheckCircle2,
   Eye,
   FileSearch,
+  FileSpreadsheet,
   FileText,
   FileUp,
   Info,
-  KeyRound,
   Layers,
   Loader2,
-  Lock,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,7 +22,6 @@ import {
   Sparkles,
   Table2,
   Trash2,
-  Unlock,
   X,
 } from "lucide-react";
 import { DocumentDetailsModal } from "@/components/DocumentDetailsModal";
@@ -38,6 +36,7 @@ import {
 import {
   DOCUMENT_CATEGORIES,
   type BankRecord,
+  type BranchRecord,
   type DocumentCategory,
   type DocumentLifecycleStatus,
   type DocumentRecord,
@@ -49,12 +48,13 @@ import {
 interface DocumentsViewProps {
   user: UserProfile;
   banks: BankRecord[];
+  branches?: BranchRecord[];
   documents: DocumentRecord[];
   language: Language;
   isOwner: boolean;
   initialBankId?: string | null;
+  initialBranchId?: string | null;
   onRefresh: () => Promise<void>;
-  onOwnerChanged: (unlocked: boolean) => Promise<void>;
   onOpenViewer: (doc: {
     id: string;
     title: string;
@@ -72,6 +72,7 @@ interface QueuedUploadItem {
   fileSignature: string;
   fileHash: string | null;
   bankId: string;
+  branchId: string;
   category: DocumentCategory;
   title: string;
   documentFamily: string;
@@ -178,26 +179,22 @@ function makeClientId(): string {
 export function DocumentsView({
   user,
   banks,
+  branches = [],
   documents,
   language,
   isOwner,
   initialBankId,
+  initialBranchId,
   onRefresh,
-  onOwnerChanged,
   onOpenViewer,
 }: DocumentsViewProps) {
   const t = UI_COPY[language].documents;
   const multiFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Owner Ingestion Key unlock state
-  const [showOwnerBox, setShowOwnerBox] = useState(false);
-  const [ownerKeyInput, setOwnerKeyInput] = useState("");
-  const [ownerAuthLoading, setOwnerAuthLoading] = useState(false);
-  const [ownerAuthError, setOwnerAuthError] = useState<string | null>(null);
-
-  // Batch upload workspace state (Owner-only)
+  // Batch upload workspace state (Super Admin only)
   const [uploadTab, setUploadTab] = useState<UploadTab>("multi_pdf");
   const [defaultBankId, setDefaultBankId] = useState(initialBankId || banks[0]?.id || "");
+  const [defaultBranchId, setDefaultBranchId] = useState(initialBranchId || "library");
   const [defaultLifecycle, setDefaultLifecycle] =
     useState<DocumentLifecycleStatus>("latest");
   const [defaultAutoVision, setDefaultAutoVision] = useState(true);
@@ -211,6 +208,7 @@ export function DocumentsView({
   // Document management table filters
   const [tableQuery, setTableQuery] = useState("");
   const [filterBankId, setFilterBankId] = useState(initialBankId || "all");
+  const [filterBranchId, setFilterBranchId] = useState(initialBranchId || "all");
   const [filterCategory, setFilterCategory] = useState<string>("all");
   const [filterLifecycle, setFilterLifecycle] = useState<string>("all");
 
@@ -223,7 +221,7 @@ export function DocumentsView({
   const [searchResults, setSearchResults] = useState<PageSearchResult[] | null>(null);
 
   // Modals & row action states
-  const [detailsDocId, setDetailsDocId] = useState<string | null>(null);
+  const [detailsModal, setDetailsModal] = useState<{ id: string; sheet?: number } | null>(null);
   const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<DocumentRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [reindexingId, setReindexingId] = useState<string | null>(null);
@@ -274,6 +272,10 @@ export function DocumentsView({
     const q = tableQuery.trim().toLowerCase();
     return documents.filter((d) => {
       if (filterBankId !== "all" && d.bankId !== filterBankId) return false;
+      if (isOwner && filterBranchId !== "all") {
+        if (filterBranchId === "library" && d.branchId) return false;
+        if (filterBranchId !== "library" && d.branchId !== filterBranchId) return false;
+      }
       if (filterCategory !== "all" && d.category !== filterCategory) return false;
       if (filterLifecycle !== "all" && d.lifecycleStatus !== filterLifecycle) return false;
       if (q) {
@@ -283,6 +285,8 @@ export function DocumentsView({
           d.documentFamily,
           d.edition,
           d.bankName || "",
+          d.branchName || "",
+          d.branchCode || "",
           getShortCategoryLabel(d.category),
         ]
           .join(" ")
@@ -291,7 +295,7 @@ export function DocumentsView({
       }
       return true;
     });
-  }, [documents, filterBankId, filterCategory, filterLifecycle, tableQuery]);
+  }, [documents, filterBankId, filterBranchId, filterCategory, filterLifecycle, tableQuery, isOwner]);
 
   const queueStats = useMemo(() => {
     let pending = 0;
@@ -309,53 +313,26 @@ export function DocumentsView({
     return { total: queue.length, pending, uploading, success, duplicate, failed };
   }, [queue]);
 
-  async function handleUnlockOwner(e: React.FormEvent) {
-    e.preventDefault();
-    if (!ownerKeyInput.trim()) return;
-    setOwnerAuthLoading(true);
-    setOwnerAuthError(null);
-    try {
-      const res = await fetch("/api/owner/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ownerKey: ownerKeyInput.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setOwnerAuthError(data.error || "Invalid owner ingestion key.");
-        return;
-      }
-      setOwnerKeyInput("");
-      setShowOwnerBox(false);
-      await onOwnerChanged(true);
-    } catch {
-      setOwnerAuthError("Network error verifying owner key.");
-    } finally {
-      setOwnerAuthLoading(false);
-    }
-  }
-
-  async function handleLockOwner() {
-    setOwnerAuthLoading(true);
-    try {
-      await fetch("/api/owner/session", { method: "DELETE" });
-      setQueue([]);
-      await onOwnerChanged(false);
-    } finally {
-      setOwnerAuthLoading(false);
-    }
-  }
-
   async function runPreflightDuplicateCheck(itemsToCheck: QueuedUploadItem[]) {
     if (itemsToCheck.length === 0) return;
     setCheckingDuplicates(true);
     try {
-      const hashedPairs: Array<{ clientId: string; bankId: string; fileHash: string }> = [];
+      const hashedPairs: Array<{
+        clientId: string;
+        bankId: string;
+        branchId: string | null;
+        fileHash: string;
+      }> = [];
       for (const item of itemsToCheck) {
         if (item.file.size > PREFLIGHT_HASH_MAX_BYTES) continue;
         try {
           const hash = item.fileHash || (await computeFileSha256(item.file));
-          hashedPairs.push({ clientId: item.id, bankId: item.bankId, fileHash: hash });
+          hashedPairs.push({
+            clientId: item.id,
+            bankId: item.bankId,
+            branchId: item.branchId && item.branchId !== "library" ? item.branchId : null,
+            fileHash: hash,
+          });
         } catch {
           // Will still compute hash and check server-side during upload
         }
@@ -449,8 +426,15 @@ export function DocumentsView({
     const preset = nextEditionPreset;
 
     incoming.forEach((file, idx) => {
-      if (!file.name.toLowerCase().endsWith(".pdf")) {
-        skippedMessages.push(`"${file.name}" skipped (only .pdf files are supported).`);
+      const lower = file.name.toLowerCase();
+      const isPdf = lower.endsWith(".pdf");
+      const isExcel = lower.endsWith(".xls") || lower.endsWith(".xlsx");
+      if (!isPdf && !isExcel) {
+        skippedMessages.push(`"${file.name}" skipped (only .pdf, .xls, and .xlsx files are supported).`);
+        return;
+      }
+      if (isExcel && file.size > 25 * 1024 * 1024) {
+        skippedMessages.push(`"${file.name}" skipped (Excel BOQ files must be <= 25 MB).`);
         return;
       }
       if (file.size === 0) {
@@ -468,12 +452,12 @@ export function DocumentsView({
       }
       existingSignatures.add(sig);
 
-      const inferred = inferPdfMetadata(file.name);
+      const inferred = inferPdfMetadata(file.name.replace(/\.xlsx?$/i, ".pdf"));
       const usePreset = Boolean(preset && idx === 0);
       const bankId = usePreset && preset ? preset.bankId : effectiveDefaultBankId;
       const category: DocumentCategory = usePreset && preset
         ? preset.category
-        : isBoqMode
+        : isBoqMode || isExcel
         ? "boq"
         : inferCategoryFromFilename(file.name, "architectural_manual");
 
@@ -503,6 +487,7 @@ export function DocumentsView({
         fileSignature: sig,
         fileHash: null,
         bankId,
+        branchId: defaultBranchId || "library",
         category,
         title: inferred.title,
         documentFamily: family,
@@ -612,10 +597,62 @@ export function DocumentsView({
         : new Date().getFullYear();
 
       try {
+        const isExcel =
+          item.file.name.toLowerCase().endsWith(".xls") ||
+          item.file.name.toLowerCase().endsWith(".xlsx");
+        const resolvedBranchId =
+          item.branchId && item.branchId !== "library" ? item.branchId : null;
+
+        if (isExcel) {
+          updateQueueItem(item.id, {
+            progressPercent: 25,
+            stage: "Parsing Excel worksheets & generating embeddings...",
+          });
+          const fd = new FormData();
+          fd.append("file", item.file);
+          fd.append("bankId", item.bankId);
+          if (resolvedBranchId) fd.append("branchId", resolvedBranchId);
+          fd.append("title", item.title.trim() || item.file.name.replace(/\.xlsx?$/i, ""));
+          if (item.documentFamily.trim()) fd.append("documentFamily", item.documentFamily.trim());
+          fd.append("edition", item.edition.trim() || "BOQ Rev 1");
+          if (Number.isFinite(parsedVer) && parsedVer > 0) {
+            fd.append("versionNumber", String(parsedVer));
+          }
+          if (item.publicationDate) fd.append("publicationDate", item.publicationDate);
+          fd.append("lifecycleStatus", item.lifecycleStatus);
+
+          const exRes = await fetch("/api/documents/excel-upload", {
+            method: "POST",
+            body: fd,
+          });
+          const exData = await exRes.json().catch(() => ({}));
+          if (exRes.status === 409 && exData.duplicate) {
+            throw new DuplicateDocumentError(
+              exData.error || "Duplicate Excel workbook already uploaded.",
+              exData.existingDocument
+            );
+          }
+          if (!exRes.ok) {
+            throw new Error(exData.error || "Excel BOQ upload failed.");
+          }
+
+          succeeded += 1;
+          updateQueueItem(item.id, {
+            status: "success",
+            progressPercent: 100,
+            stage: "Indexed & Ready",
+            resultSummary: `${exData.sheetCount} worksheet(s), ${exData.boqItemCount} BOQ item(s), ${exData.chunksCreated} chunk(s)`,
+            errorMessage: null,
+          });
+          await onRefresh();
+          continue;
+        }
+
         const result = await uploadAndIndexPdf({
           file: item.file,
           userId: user.id,
           bankId: item.bankId,
+          branchId: resolvedBranchId,
           title: item.title.trim() || item.file.name.replace(/\.pdf$/i, ""),
           documentFamily: item.documentFamily.trim() || undefined,
           edition: item.edition.trim() || "Standard Edition",
@@ -842,7 +879,7 @@ export function DocumentsView({
 
   return (
     <div className="space-y-6">
-      {/* Header + Owner Key Toggle */}
+      {/* Header + Role Badge */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight">{t.title}</h1>
@@ -850,33 +887,15 @@ export function DocumentsView({
         </div>
 
         {isOwner ? (
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30">
-              <Unlock className="h-3.5 w-3.5" />
-              {t.ownerActiveBadge}
-            </span>
-            <button
-              type="button"
-              disabled={ownerAuthLoading || isBatchRunning}
-              onClick={handleLockOwner}
-              className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-amber-500/50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <Lock className="h-3.5 w-3.5" />
-              {t.lockOwnerBtn}
-            </button>
-          </div>
+          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Super Admin — Upload & Manage Enabled
+          </span>
         ) : (
-          <button
-            type="button"
-            onClick={() => {
-              setShowOwnerBox((prev) => !prev);
-              setOwnerAuthError(null);
-            }}
-            className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-teal-500/50 text-xs font-medium text-[var(--text-secondary)] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <KeyRound className="h-3.5 w-3.5 text-teal-500" />
-            {t.ownerAccessToggle}
-          </button>
+          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+            <ShieldCheck className="h-3.5 w-3.5 text-teal-500" />
+            Branch Read-Only View
+          </span>
         )}
       </div>
 
@@ -912,9 +931,9 @@ export function DocumentsView({
         </div>
       )}
 
-      {/* Public Read-Only Notice + Discreet Owner Unlock Box */}
+      {/* Branch Read-Only Notice */}
       {!isOwner && (
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <div className="flex items-start gap-3">
             <ShieldCheck className="h-5 w-5 text-teal-500 shrink-0 mt-0.5" />
             <div className="min-w-0">
@@ -924,35 +943,6 @@ export function DocumentsView({
               </p>
             </div>
           </div>
-
-          {showOwnerBox && (
-            <form
-              onSubmit={handleUnlockOwner}
-              className="pt-2 border-t border-[var(--border-subtle)] flex flex-col sm:flex-row gap-2"
-            >
-              <input
-                type="password"
-                value={ownerKeyInput}
-                onChange={(e) => setOwnerKeyInput(e.target.value)}
-                placeholder={t.ownerKeyPlaceholder}
-                autoComplete="off"
-                className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-mono outline-none focus:border-teal-500"
-              />
-              <button
-                type="submit"
-                disabled={ownerAuthLoading || !ownerKeyInput.trim()}
-                className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
-              >
-                {ownerAuthLoading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Unlock className="h-3.5 w-3.5" />
-                )}
-                {t.unlockOwnerBtn}
-              </button>
-            </form>
-          )}
-          {ownerAuthError && <p className="text-xs text-red-500">{ownerAuthError}</p>}
         </div>
       )}
 
@@ -1048,7 +1038,7 @@ export function DocumentsView({
           ) : (
             <>
               {/* Batch Defaults Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
                     Default Bank for New Files *
@@ -1062,6 +1052,25 @@ export function DocumentsView({
                     {banks.map((b) => (
                       <option key={b.id} value={b.id}>
                         {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                    Assign Scope / Branch
+                  </label>
+                  <select
+                    value={defaultBranchId}
+                    onChange={(e) => setDefaultBranchId(e.target.value)}
+                    disabled={isBatchRunning}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
+                  >
+                    <option value="library">Shared Library (link per package)</option>
+                    {branches.map((br) => (
+                      <option key={br.id} value={br.id}>
+                        {br.bankName} · {br.name} ({br.branchCode})
                       </option>
                     ))}
                   </select>
@@ -1146,7 +1155,7 @@ export function DocumentsView({
                 <input
                   ref={multiFileInputRef}
                   type="file"
-                  accept="application/pdf,.pdf"
+                  accept="application/pdf,.pdf,.xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   multiple
                   disabled={isBatchRunning}
                   onChange={(e) => {
@@ -1506,6 +1515,23 @@ export function DocumentsView({
               ))}
             </select>
 
+            {isOwner && branches.length > 0 && (
+              <select
+                value={filterBranchId}
+                onChange={(e) => setFilterBranchId(e.target.value)}
+                aria-label="Filter by Branch"
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs font-semibold outline-none focus:border-teal-500"
+              >
+                <option value="all">All Scopes / Branches</option>
+                <option value="library">Shared Library</option>
+                {branches.map((br) => (
+                  <option key={br.id} value={br.id}>
+                    {br.name} ({br.branchCode})
+                  </option>
+                ))}
+              </select>
+            )}
+
             <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
               {(
                 [
@@ -1586,18 +1612,24 @@ export function DocumentsView({
                     ? Math.min(100, Math.round((doc.processedPages / doc.pageCount) * 100))
                     : 0;
                 const activeOp = isDocumentActivelyProcessing(doc);
+                const isExcel =
+                  doc.sourceFormat === "xls" || doc.sourceFormat === "xlsx";
                 return (
                   <tr key={doc.id} className="hover:bg-[var(--bg-elevated)]/40 transition">
                     <td className="px-3.5 py-3 max-w-[280px]">
                       <div className="flex items-start gap-2.5 min-w-0">
                         <div
                           className={`h-8 w-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
-                            doc.category === "boq"
+                            isExcel
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                              : doc.category === "boq"
                               ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
                               : "bg-teal-500/15 text-teal-600 dark:text-teal-300"
                           }`}
                         >
-                          {doc.category === "boq" ? (
+                          {isExcel ? (
+                            <FileSpreadsheet className="h-4 w-4" />
+                          ) : doc.category === "boq" ? (
                             <Table2 className="h-4 w-4" />
                           ) : (
                             <FileText className="h-4 w-4" />
@@ -1607,19 +1639,36 @@ export function DocumentsView({
                           <div className="font-semibold text-[var(--text-primary)] truncate" title={doc.title}>
                             {doc.title}
                           </div>
-                          <div className="text-[11px] text-[var(--text-secondary)] truncate">
-                            {doc.pageCount}p · {doc.chunkCount} chunks
-                            {(doc.boqItemCount || 0) > 0
-                              ? ` · ${doc.boqItemCount} BOQ rows`
-                              : ""}
+                          <div className="text-[11px] text-[var(--text-secondary)] truncate flex items-center gap-1.5">
+                            {isExcel && (
+                              <span className="px-1 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono text-[9px] font-bold uppercase">
+                                {doc.sourceFormat}
+                              </span>
+                            )}
+                            <span>
+                              {isExcel
+                                ? `${doc.worksheetCount || doc.pageCount} sheets`
+                                : `${doc.pageCount}p`}{" "}
+                              · {doc.chunkCount} chunks
+                              {(doc.boqItemCount || 0) > 0
+                                ? ` · ${doc.boqItemCount} BOQ rows`
+                                : ""}
+                            </span>
                           </div>
                         </div>
                       </div>
                     </td>
                     <td className="px-3 py-3 whitespace-nowrap">
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300 border border-teal-500/25">
-                        {doc.bankName}
-                      </span>
+                      <div className="flex flex-col gap-0.5">
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-500/15 text-teal-600 dark:text-teal-300 border border-teal-500/25 w-fit">
+                          {doc.bankName}
+                        </span>
+                        {doc.branchName && (
+                          <span className="text-[10px] text-[var(--text-secondary)] font-medium">
+                            {doc.branchName} ({doc.branchCode})
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-3 whitespace-nowrap">
                       <span
@@ -1678,22 +1727,28 @@ export function DocumentsView({
                         <button
                           type="button"
                           onClick={() =>
-                            onOpenViewer({
-                              id: doc.id,
-                              title: doc.title,
-                              bankName: doc.bankName,
-                              page: 1,
-                            })
+                            isExcel
+                              ? setDetailsModal({ id: doc.id, sheet: 1 })
+                              : onOpenViewer({
+                                  id: doc.id,
+                                  title: doc.title,
+                                  bankName: doc.bankName,
+                                  page: 1,
+                                })
                           }
-                          title={t.openViewer}
-                          className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          title={isExcel ? "View Excel Worksheets" : t.openViewer}
+                          className={`px-2.5 py-1.5 rounded-lg text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                            isExcel
+                              ? "bg-emerald-600 hover:bg-emerald-500"
+                              : "bg-teal-600 hover:bg-teal-500"
+                          }`}
                         >
-                          <Eye className="h-3 w-3" />
-                          PDF
+                          {isExcel ? <Table2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                          {isExcel ? "Sheets" : "PDF"}
                         </button>
                         <button
                           type="button"
-                          onClick={() => setDetailsDocId(doc.id)}
+                          onClick={() => setDetailsModal({ id: doc.id })}
                           title={t.viewDetails}
                           className="px-2 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/50 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
                         >
@@ -1803,6 +1858,7 @@ export function DocumentsView({
                 ? Math.min(100, Math.round((doc.processedPages / doc.pageCount) * 100))
                 : 0;
             const activeOp = isDocumentActivelyProcessing(doc);
+            const isExcel = doc.sourceFormat === "xls" || doc.sourceFormat === "xlsx";
             return (
               <div
                 key={doc.id}
@@ -1848,21 +1904,25 @@ export function DocumentsView({
                   <button
                     type="button"
                     onClick={() =>
-                      onOpenViewer({
-                        id: doc.id,
-                        title: doc.title,
-                        bankName: doc.bankName,
-                        page: 1,
-                      })
+                      isExcel
+                        ? setDetailsModal({ id: doc.id, sheet: 1 })
+                        : onOpenViewer({
+                            id: doc.id,
+                            title: doc.title,
+                            bankName: doc.bankName,
+                            page: 1,
+                          })
                     }
-                    className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-semibold inline-flex items-center gap-1"
+                    className={`px-3 py-1.5 rounded-lg text-white text-xs font-semibold inline-flex items-center gap-1 ${
+                      isExcel ? "bg-emerald-600" : "bg-teal-600"
+                    }`}
                   >
-                    <Eye className="h-3.5 w-3.5" />
-                    {t.openViewer}
+                    {isExcel ? <Table2 className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    {isExcel ? "View Sheets" : t.openViewer}
                   </button>
                   <button
                     type="button"
-                    onClick={() => setDetailsDocId(doc.id)}
+                    onClick={() => setDetailsModal({ id: doc.id })}
                     className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-medium inline-flex items-center gap-1"
                   >
                     <Info className="h-3.5 w-3.5 text-teal-500" />
@@ -1977,17 +2037,21 @@ export function DocumentsView({
               {searchResults.length} matching page(s) found
             </div>
             <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
-              {searchResults.map((hit) => (
+              {searchResults.map((hit) => {
+                const isExcelHit = hit.sourceType === "excel_sheet";
+                return (
                 <button
                   key={`${hit.documentId}:${hit.pageNumber}`}
                   type="button"
                   onClick={() =>
-                    onOpenViewer({
-                      id: hit.documentId,
-                      title: hit.documentTitle,
-                      bankName: hit.bankName,
-                      page: hit.pageNumber,
-                    })
+                    isExcelHit
+                      ? setDetailsModal({ id: hit.documentId, sheet: hit.pageNumber })
+                      : onOpenViewer({
+                          id: hit.documentId,
+                          title: hit.documentTitle,
+                          bankName: hit.bankName,
+                          page: hit.pageNumber,
+                        })
                   }
                   className="w-full text-left rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-teal-500/60 p-3 transition cursor-pointer"
                 >
@@ -2002,9 +2066,16 @@ export function DocumentsView({
                         {hit.versionNumber ? ` · v${hit.versionNumber}` : ""})
                       </span>
                     </div>
-                    <span className="font-mono font-semibold text-amber-600 dark:text-amber-300">
-                      PDF Page {hit.pageNumber}
-                      {hit.pageLabel ? ` · ${hit.pageLabel}` : ""}
+                    <span
+                      className={`font-mono font-semibold ${
+                        isExcelHit
+                          ? "text-emerald-600 dark:text-emerald-300"
+                          : "text-amber-600 dark:text-amber-300"
+                      }`}
+                    >
+                      {isExcelHit
+                        ? `Sheet: ${hit.worksheetName || `#${hit.pageNumber}`}`
+                        : `PDF Page ${hit.pageNumber}${hit.pageLabel ? ` · ${hit.pageLabel}` : ""}`}
                     </span>
                   </div>
                   {hit.sectionTitle && (
@@ -2016,7 +2087,8 @@ export function DocumentsView({
                     {hit.snippet}
                   </p>
                 </button>
-              ))}
+                );
+              })}
               {searchResults.length === 0 && (
                 <p className="text-xs text-[var(--text-secondary)] py-3 text-center">
                   No pages matched your query.
@@ -2027,12 +2099,13 @@ export function DocumentsView({
         )}
       </div>
 
-      {/* Document Details Modal */}
-      {detailsDocId && (
+      {/* Document Details & Excel Worksheet Modal */}
+      {detailsModal && (
         <DocumentDetailsModal
-          documentId={detailsDocId}
+          documentId={detailsModal.id}
+          initialSheet={detailsModal.sheet ?? null}
           language={language}
-          onClose={() => setDetailsDocId(null)}
+          onClose={() => setDetailsModal(null)}
           onOpenViewer={onOpenViewer}
         />
       )}

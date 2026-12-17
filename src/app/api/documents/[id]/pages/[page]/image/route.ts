@@ -1,25 +1,30 @@
 import { get } from "@vercel/blob";
 import { NextRequest, NextResponse } from "next/server";
+import { canUserAccessDocument } from "@/lib/access-control";
 import { requireAuth } from "@/lib/auth";
 import { query } from "@/lib/db";
 
 /**
  * Authorized private PDF page image endpoint.
  * Streams compressed thumbnails (?variant=thumb) or high-res previews (?variant=full)
- * strictly from Private Vercel Blob after verifying document ownership.
+ * strictly from Private Vercel Blob after verifying branch-level document access.
  * Never exposes private Blob URLs or access tokens to the client.
  */
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string; page: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
 
   const { id: documentId, page: pageParam } = await context.params;
   const pageNumber = Number.parseInt(pageParam, 10);
   if (!Number.isFinite(pageNumber) || pageNumber < 1 || pageNumber > 5000) {
     return NextResponse.json({ error: "Invalid page number." }, { status: 400 });
+  }
+
+  if (!(await canUserAccessDocument(auth.user, auth.orgOwnerId, documentId))) {
+    return NextResponse.json({ error: "Page not found." }, { status: 404 });
   }
 
   const variant =
@@ -32,7 +37,7 @@ export async function GET(
     `SELECT thumbnail_storage_key, preview_storage_key
      FROM botbuddy_document_pages
      WHERE document_id = $1 AND page_number = $2 AND user_id = $3`,
-    [documentId, pageNumber, auth.user.id]
+    [documentId, pageNumber, auth.orgOwnerId]
   );
 
   if (res.rows.length === 0) {

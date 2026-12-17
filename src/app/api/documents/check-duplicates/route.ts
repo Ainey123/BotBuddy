@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAuth } from "@/lib/auth";
+import { requireSuperAdmin } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const checkDuplicatesSchema = z.object({
   items: z
@@ -10,6 +9,7 @@ const checkDuplicatesSchema = z.object({
       z.object({
         clientId: z.string().min(1).max(120),
         bankId: z.string().uuid(),
+        branchId: z.string().uuid().optional().nullable(),
         fileHash: z.string().trim().min(16).max(128),
       })
     )
@@ -18,14 +18,12 @@ const checkDuplicatesSchema = z.object({
 });
 
 /**
- * Owner-only pre-flight SHA-256 duplicate check for multi-PDF / multi-BOQ batch uploads.
- * Prevents uploading and reprocessing files that already exist under the target bank.
+ * Super-Admin-only pre-flight SHA-256 duplicate check for multi-PDF / multi-BOQ batch uploads.
+ * Scoped per (bank, branch/library, fileHash) so separate branches can upload identical templates if needed.
  */
 export async function POST(req: NextRequest) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
 
   try {
     const body = await req.json();
@@ -38,6 +36,7 @@ export async function POST(req: NextRequest) {
     const existingRes = await query<{
       id: string;
       bank_id: string;
+      branch_id: string | null;
       bank_name: string;
       title: string;
       edition: string;
@@ -46,19 +45,19 @@ export async function POST(req: NextRequest) {
       status: string;
       page_count: number;
     }>(
-      `SELECT d.id, d.bank_id, b.name AS bank_name, d.title, d.edition,
+      `SELECT d.id, d.bank_id, d.branch_id, b.name AS bank_name, d.title, d.edition,
               d.version_number, d.file_hash, d.status, d.page_count
        FROM botbuddy_documents d
        JOIN botbuddy_banks b ON b.id = d.bank_id
        WHERE d.user_id = $1
          AND d.file_hash = ANY($2::text[])
          AND d.status <> 'failed'`,
-      [auth.user.id, uniqueHashes]
+      [auth.orgOwnerId, uniqueHashes]
     );
 
-    const byBankAndHash = new Map<string, (typeof existingRes.rows)[number]>();
+    const byScopeAndHash = new Map<string, (typeof existingRes.rows)[number]>();
     for (const row of existingRes.rows) {
-      byBankAndHash.set(`${row.bank_id}:${row.file_hash}`, row);
+      byScopeAndHash.set(`${row.bank_id}:${row.branch_id || ""}:${row.file_hash}`, row);
     }
 
     const duplicates: Record<
@@ -75,7 +74,7 @@ export async function POST(req: NextRequest) {
     > = {};
 
     for (const item of parsed.data.items) {
-      const match = byBankAndHash.get(`${item.bankId}:${item.fileHash}`);
+      const match = byScopeAndHash.get(`${item.bankId}:${item.branchId || ""}:${item.fileHash}`);
       if (match) {
         duplicates[item.clientId] = {
           id: match.id,

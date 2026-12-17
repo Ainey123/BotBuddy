@@ -1,9 +1,9 @@
 import { del } from "@vercel/blob";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAuth } from "@/lib/auth";
+import { UUID_REGEX } from "@/lib/access-control";
+import { requireAuth, requireSuperAdmin } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const updateBankSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
@@ -18,12 +18,18 @@ const updateBankSchema = z.object({
 });
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
   const { id } = await context.params;
+  if (!UUID_REGEX.test(id)) {
+    return NextResponse.json({ error: "Bank not found." }, { status: 404 });
+  }
+  if (!auth.isSuperAdmin && auth.user.bankId !== id) {
+    return NextResponse.json({ error: "Bank not found." }, { status: 404 });
+  }
 
   const res = await query<{
     id: string;
@@ -39,7 +45,7 @@ export async function GET(
     `SELECT id, user_id, name, short_code, logo_url, description, accent_color, created_at, updated_at
      FROM botbuddy_banks
      WHERE id = $1 AND user_id = $2`,
-    [id, auth.user.id]
+    [id, auth.orgOwnerId]
   );
 
   if (res.rows.length === 0) {
@@ -65,11 +71,12 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
+  if (!UUID_REGEX.test(id)) {
+    return NextResponse.json({ error: "Bank not found." }, { status: 404 });
+  }
 
   try {
     const body = await req.json();
@@ -106,7 +113,7 @@ export async function PATCH(
       return NextResponse.json({ error: "No fields provided." }, { status: 400 });
     }
 
-    params.push(id, auth.user.id);
+    params.push(id, auth.orgOwnerId);
     const res = await query<{
       id: string;
       user_id: string;
@@ -153,18 +160,19 @@ export async function DELETE(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
+  if (!UUID_REGEX.test(id)) {
+    return NextResponse.json({ error: "Bank not found." }, { status: 404 });
+  }
 
   try {
     const [blobsRes, pageImgsRes] = await Promise.all([
       query<{ storage_key: string | null }>(
         `SELECT storage_key FROM botbuddy_documents
          WHERE bank_id = $1 AND user_id = $2 AND storage_key IS NOT NULL`,
-        [id, auth.user.id]
+        [id, auth.orgOwnerId]
       ),
       query<{
         thumbnail_storage_key: string | null;
@@ -174,7 +182,7 @@ export async function DELETE(
          FROM botbuddy_document_pages
          WHERE bank_id = $1 AND user_id = $2
            AND (thumbnail_storage_key IS NOT NULL OR preview_storage_key IS NOT NULL)`,
-        [id, auth.user.id]
+        [id, auth.orgOwnerId]
       ),
     ]);
 
@@ -182,7 +190,7 @@ export async function DELETE(
       `DELETE FROM botbuddy_banks
        WHERE id = $1 AND user_id = $2
        RETURNING id`,
-      [id, auth.user.id]
+      [id, auth.orgOwnerId]
     );
 
     if (delRes.rows.length === 0) {

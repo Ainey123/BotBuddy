@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireAuth } from "@/lib/auth";
+import { requireSuperAdmin } from "@/lib/auth";
 import { GeminiRateLimitError } from "@/lib/gemini";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
 import { reindexDocumentEmbeddings } from "@/lib/reindex";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -11,10 +10,8 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
   const { id } = await context.params;
 
   const rl = checkRateLimit(`reindex:${auth.user.id}`, 20, 10 * 60_000);
@@ -31,7 +28,7 @@ export async function POST(
 
     const result = await reindexDocumentEmbeddings({
       documentId: id,
-      userId: auth.user.id,
+      userId: auth.orgOwnerId,
       force,
     });
 

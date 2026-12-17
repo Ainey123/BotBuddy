@@ -16,7 +16,10 @@
     "bench": "tsx scripts/benchmark.ts",
     "test:rag": "tsx scripts/e2e-test.ts",
     "test:v2": "tsx scripts/test-v2-features.ts",
-    "test:v3": "tsx scripts/test-v3-batch-delete.ts"
+    "test:v3": "tsx scripts/test-v3-batch-delete.ts",
+    "test:v4": "tsx scripts/test-v4-multibranch.ts",
+    "admin:ensure": "tsx scripts/ensure-super-admin.ts",
+    "ingest:midh-ranjha": "tsx scripts/ingest-midh-ranjha.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
@@ -32,6 +35,7 @@
     "react-dom": "^19.2.0",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
+    "xlsx": "^0.18.5",
     "zod": "^3.25.0"
   },
   "devDependencies": {

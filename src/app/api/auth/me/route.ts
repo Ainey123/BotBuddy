@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import {
   getSessionUser,
-  invalidateDefaultWorkspaceCache,
+  hashPassword,
   requireAuth,
+  verifyPassword,
 } from "@/lib/auth";
 import { query } from "@/lib/db";
 
@@ -11,28 +12,36 @@ const updateProfileSchema = z.object({
   fullName: z.string().trim().min(2).max(120).optional(),
   preferredLanguage: z.enum(["en", "ur"]).optional(),
   preferredTheme: z.enum(["light", "dark", "system"]).optional(),
+  currentPassword: z.string().min(1).max(200).optional(),
+  newPassword: z.string().min(8).max(200).optional(),
 });
 
-export async function GET() {
-  const user = await getSessionUser();
+export async function GET(req: NextRequest) {
+  const user = await getSessionUser(req);
+  if (!user) {
+    return NextResponse.json({ user: null }, { status: 200 });
+  }
   return NextResponse.json({ user });
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
 
   try {
     const body = await req.json();
     const parsed = updateProfileSchema.safeParse(body);
     if (!parsed.success) {
-      return NextResponse.json({ error: "Invalid preference values." }, { status: 400 });
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "Invalid preference values." },
+        { status: 400 }
+      );
     }
 
     const updates: string[] = [];
     const params: unknown[] = [];
 
-    if (parsed.data.fullName !== undefined) {
+    if (parsed.data.fullName !== undefined && auth.user.role === "super_admin") {
       params.push(parsed.data.fullName);
       updates.push(`full_name = $${params.length}`);
     }
@@ -45,38 +54,46 @@ export async function PATCH(req: NextRequest) {
       updates.push(`preferred_theme = $${params.length}`);
     }
 
-    if (updates.length === 0) {
-      return NextResponse.json({ user: auth.user });
+    // Optional self-service password change for Super Admin only (branch passwords managed by Super Admin)
+    if (parsed.data.newPassword) {
+      if (auth.user.role !== "super_admin") {
+        return NextResponse.json(
+          { error: "Contact Super Admin to reset your branch password." },
+          { status: 403 }
+        );
+      }
+      if (!parsed.data.currentPassword) {
+        return NextResponse.json(
+          { error: "Current password is required to change your password." },
+          { status: 400 }
+        );
+      }
+      const pwRes = await query<{ password_hash: string }>(
+        "SELECT password_hash FROM botbuddy_users WHERE id = $1",
+        [auth.user.id]
+      );
+      const valid = await verifyPassword(
+        parsed.data.currentPassword,
+        pwRes.rows[0]?.password_hash || ""
+      );
+      if (!valid) {
+        return NextResponse.json({ error: "Current password is incorrect." }, { status: 403 });
+      }
+      const nextHash = await hashPassword(parsed.data.newPassword);
+      params.push(nextHash);
+      updates.push(`password_hash = $${params.length}`);
     }
 
-    params.push(auth.user.id);
-    const res = await query<{
-      id: string;
-      email: string;
-      full_name: string;
-      preferred_language: "en" | "ur";
-      preferred_theme: "light" | "dark" | "system";
-      created_at: Date;
-    }>(
-      `UPDATE botbuddy_users
-       SET ${updates.join(", ")}, updated_at = NOW()
-       WHERE id = $${params.length}
-       RETURNING id, email, full_name, preferred_language, preferred_theme, created_at`,
-      params
-    );
+    if (updates.length > 0) {
+      params.push(auth.user.id);
+      await query(
+        `UPDATE botbuddy_users SET ${updates.join(", ")}, updated_at = NOW() WHERE id = $${params.length}`,
+        params
+      );
+    }
 
-    const row = res.rows[0];
-    invalidateDefaultWorkspaceCache();
-    return NextResponse.json({
-      user: {
-        id: row.id,
-        email: row.email,
-        fullName: row.full_name,
-        preferredLanguage: row.preferred_language === "ur" ? "ur" : "en",
-        preferredTheme: row.preferred_theme || "dark",
-        createdAt: row.created_at.toISOString(),
-      },
-    });
+    const refreshed = await getSessionUser(req);
+    return NextResponse.json({ user: refreshed || auth.user });
   } catch (err) {
     console.error("Profile update error:", err instanceof Error ? err.message : "unknown");
     return NextResponse.json({ error: "Unable to save preferences." }, { status: 500 });

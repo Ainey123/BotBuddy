@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAuth } from "@/lib/auth";
+import { appendAccessibleDocumentsClause, UUID_REGEX } from "@/lib/access-control";
+import { logAuditEvent } from "@/lib/audit";
+import { getRequestIp, requireAuth, requireSuperAdmin } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 const MAX_FILE_SIZE_BYTES = 260 * 1024 * 1024; // 260 MB
 
@@ -19,6 +20,9 @@ const CATEGORY_VALUES = [
 
 const createDocumentSchema = z.object({
   bankId: z.string().uuid(),
+  branchId: z.string().uuid().optional().nullable(),
+  packageId: z.string().uuid().optional().nullable(),
+  docRole: z.enum(["boq", "manual", "lop", "supporting"]).optional().nullable(),
   title: z.string().trim().min(2).max(240),
   originalFilename: z.string().trim().min(1).max(260),
   documentFamily: z.string().trim().min(2).max(200).optional(),
@@ -60,13 +64,17 @@ function inferDocumentType(category: string): string {
   }
 }
 
+function inferDocRole(category: string): "boq" | "manual" | "lop" | "supporting" {
+  if (category === "boq") return "boq";
+  if (category === "construction_drawing") return "lop";
+  if (category === "architectural_manual" || category === "electrical_manual") return "manual";
+  return "supporting";
+}
+
 function inferFamilyName(title: string): string {
   return (
     title
-      .replace(
-        /\b(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\s+edition\b/gi,
-        ""
-      )
+      .replace(/\b(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\s+edition\b/gi, "")
       .replace(/\b(?:v|ver|version|rev|edition)\s*\.?\s*\d+(?:\.\d+)?\b/gi, "")
       .replace(/\b(19|20)\d{2}\b/g, "")
       .replace(/[-–—_()]+/g, " ")
@@ -82,7 +90,7 @@ function formatDateOnly(val: Date | string | null): string | null {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireAuth();
+  const auth = await requireAuth(req);
   if (auth.error) return auth.error;
 
   try {
@@ -92,22 +100,43 @@ export async function GET(req: NextRequest) {
     const category = searchParams.get("category");
     const lifecycleStatus = searchParams.get("lifecycleStatus");
     const documentFamily = searchParams.get("documentFamily");
+    const requestedBranchId = searchParams.get("branchId");
+    const visibilityScope = searchParams.get("visibilityScope");
     const search = searchParams.get("q")?.trim();
     const page = Math.max(1, Number.parseInt(searchParams.get("page") || "1", 10) || 1);
     const pageSize = Math.min(
-      50,
-      Math.max(1, Number.parseInt(searchParams.get("pageSize") || "30", 10) || 30)
+      100,
+      Math.max(1, Number.parseInt(searchParams.get("pageSize") || "50", 10) || 50)
     );
     const offset = (page - 1) * pageSize;
 
-    const where: string[] = ["d.user_id = $1"];
-    const params: unknown[] = [auth.user.id];
+    const params: unknown[] = [auth.orgOwnerId];
+    const accessClause = appendAccessibleDocumentsClause(auth.user, "d", params);
+    const where: string[] = ["d.user_id = $1", accessClause];
 
-    if (bankId) {
+    if (bankId && bankId !== "all" && UUID_REGEX.test(bankId)) {
       params.push(bankId);
       where.push(`d.bank_id = $${params.length}`);
     }
-    if (status) {
+    if (auth.isSuperAdmin) {
+      if (requestedBranchId === "library") {
+        where.push(`d.branch_id IS NULL`);
+      } else if (requestedBranchId && requestedBranchId !== "all" && UUID_REGEX.test(requestedBranchId)) {
+        params.push(requestedBranchId);
+        const bi = params.length;
+        where.push(`(
+          d.branch_id = $${bi}::uuid
+          OR EXISTS (SELECT 1 FROM botbuddy_branch_documents bd WHERE bd.document_id = d.id AND bd.branch_id = $${bi}::uuid)
+          OR EXISTS (SELECT 1 FROM botbuddy_package_documents pd JOIN botbuddy_document_packages pk ON pk.id = pd.package_id WHERE pd.document_id = d.id AND pk.branch_id = $${bi}::uuid)
+          OR EXISTS (SELECT 1 FROM botbuddy_document_packages pk WHERE pk.manual_document_id = d.id AND pk.branch_id = $${bi}::uuid)
+        )`);
+      }
+      if (visibilityScope === "library" || visibilityScope === "branch") {
+        params.push(visibilityScope);
+        where.push(`d.visibility_scope = $${params.length}`);
+      }
+    }
+    if (status && status !== "all") {
       params.push(status);
       where.push(`d.status = $${params.length}`);
     }
@@ -126,7 +155,7 @@ export async function GET(req: NextRequest) {
     if (search) {
       params.push(`%${search}%`);
       where.push(
-        `(d.title ILIKE $${params.length} OR d.edition ILIKE $${params.length} OR COALESCE(d.document_family, '') ILIKE $${params.length} OR d.original_filename ILIKE $${params.length} OR b.name ILIKE $${params.length})`
+        `(d.title ILIKE $${params.length} OR d.edition ILIKE $${params.length} OR COALESCE(d.document_family, '') ILIKE $${params.length} OR d.original_filename ILIKE $${params.length} OR b.name ILIKE $${params.length} OR COALESCE(br.name, '') ILIKE $${params.length})`
       );
     }
 
@@ -134,6 +163,7 @@ export async function GET(req: NextRequest) {
       `SELECT count(*)::text AS total
        FROM botbuddy_documents d
        JOIN botbuddy_banks b ON b.id = d.bank_id
+       LEFT JOIN botbuddy_branches br ON br.id = d.branch_id
        WHERE ${where.join(" AND ")}`,
       params
     );
@@ -144,6 +174,11 @@ export async function GET(req: NextRequest) {
       user_id: string;
       bank_id: string;
       bank_name: string;
+      branch_id: string | null;
+      branch_name: string | null;
+      branch_code: string | null;
+      visibility_scope: "library" | "branch" | null;
+      source_format: "pdf" | "xls" | "xlsx" | null;
       title: string;
       original_filename: string;
       document_family: string | null;
@@ -158,7 +193,6 @@ export async function GET(req: NextRequest) {
       file_hash: string;
       file_size_bytes: string;
       mime_type: string;
-      storage_key: string | null;
       storage_provider: string;
       page_count: number;
       processed_pages: number;
@@ -166,6 +200,7 @@ export async function GET(req: NextRequest) {
       visual_pages_count: number;
       chunk_count: number;
       boq_item_count: string;
+      worksheet_count: string;
       status: string;
       error_message: string | null;
       metadata: Record<string, unknown>;
@@ -173,10 +208,12 @@ export async function GET(req: NextRequest) {
       updated_at: Date;
     }>(
       `SELECT
-        d.*, b.name AS bank_name,
-        (SELECT count(*)::text FROM botbuddy_boq_items bi WHERE bi.document_id = d.id) AS boq_item_count
+        d.*, b.name AS bank_name, br.name AS branch_name, br.branch_code,
+        (SELECT count(*)::text FROM botbuddy_boq_items bi WHERE bi.document_id = d.id) AS boq_item_count,
+        (SELECT count(*)::text FROM botbuddy_document_worksheets dw WHERE dw.document_id = d.id) AS worksheet_count
        FROM botbuddy_documents d
        JOIN botbuddy_banks b ON b.id = d.bank_id
+       LEFT JOIN botbuddy_branches br ON br.id = d.branch_id
        WHERE ${where.join(" AND ")}
        ORDER BY d.lifecycle_status = 'latest' DESC, d.version_number DESC, d.created_at DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -192,6 +229,11 @@ export async function GET(req: NextRequest) {
         userId: r.user_id,
         bankId: r.bank_id,
         bankName: r.bank_name,
+        branchId: r.branch_id,
+        branchName: r.branch_name,
+        branchCode: r.branch_code,
+        visibilityScope: r.visibility_scope || (r.branch_id ? "branch" : "library"),
+        sourceFormat: r.source_format || "pdf",
         title: r.title,
         originalFilename: r.original_filename,
         documentFamily: r.document_family || r.title,
@@ -214,6 +256,7 @@ export async function GET(req: NextRequest) {
         visualPagesCount: r.visual_pages_count,
         chunkCount: r.chunk_count,
         boqItemCount: Number(r.boq_item_count || 0),
+        worksheetCount: Number(r.worksheet_count || 0),
         status: r.status,
         errorMessage: r.error_message,
         metadata: r.metadata || {},
@@ -228,11 +271,8 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
 
   try {
     const body = await req.json();
@@ -246,15 +286,39 @@ export async function POST(req: NextRequest) {
 
     const data = parsed.data;
     if (!data.originalFilename.toLowerCase().endsWith(".pdf")) {
-      return NextResponse.json({ error: "Only PDF files are accepted." }, { status: 400 });
+      return NextResponse.json({ error: "Only PDF files are accepted on this endpoint." }, { status: 400 });
     }
 
     const bankCheck = await query<{ id: string; name: string }>(
       "SELECT id, name FROM botbuddy_banks WHERE id = $1 AND user_id = $2",
-      [data.bankId, auth.user.id]
+      [data.bankId, auth.orgOwnerId]
     );
     if (bankCheck.rows.length === 0) {
       return NextResponse.json({ error: "Selected bank not found." }, { status: 404 });
+    }
+
+    let resolvedBranchId = data.branchId || null;
+    if (data.packageId) {
+      const pkgCheck = await query<{ id: string; branch_id: string }>(
+        "SELECT id, branch_id FROM botbuddy_document_packages WHERE id = $1 AND user_id = $2",
+        [data.packageId, auth.orgOwnerId]
+      );
+      if (pkgCheck.rows.length === 0) {
+        return NextResponse.json({ error: "Selected package not found." }, { status: 404 });
+      }
+      if (!resolvedBranchId && data.docRole !== "manual") {
+        resolvedBranchId = pkgCheck.rows[0].branch_id;
+      }
+    }
+
+    if (resolvedBranchId) {
+      const brCheck = await query<{ id: string }>(
+        "SELECT id FROM botbuddy_branches WHERE id = $1 AND user_id = $2",
+        [resolvedBranchId, auth.orgOwnerId]
+      );
+      if (brCheck.rows.length === 0) {
+        return NextResponse.json({ error: "Selected branch not found." }, { status: 404 });
+      }
     }
 
     if (!data.allowDuplicate) {
@@ -267,9 +331,11 @@ export async function POST(req: NextRequest) {
       }>(
         `SELECT id, title, edition, status, page_count
          FROM botbuddy_documents
-         WHERE user_id = $1 AND bank_id = $2 AND file_hash = $3 AND status <> 'failed'
+         WHERE user_id = $1 AND bank_id = $2
+           AND COALESCE(branch_id::text, '') = COALESCE($3::text, '')
+           AND file_hash = $4 AND status <> 'failed'
          LIMIT 1`,
-        [auth.user.id, data.bankId, data.fileHash]
+        [auth.orgOwnerId, data.bankId, resolvedBranchId, data.fileHash]
       );
       if (dupCheck.rows.length > 0) {
         return NextResponse.json(
@@ -286,20 +352,21 @@ export async function POST(req: NextRequest) {
     const familyName = (data.documentFamily || "").trim() || inferFamilyName(data.title);
     const docType = (data.documentType || "").trim() || inferDocumentType(data.category);
     const pubDate = data.publicationDate ? data.publicationDate : null;
+    const visibilityScope = resolvedBranchId ? "branch" : "library";
 
-    // Determine next sequential version number within (bank, family) if not explicitly provided
     const familyRes = await query<{ max_ver: string | null }>(
       `SELECT MAX(version_number)::text AS max_ver
        FROM botbuddy_documents
-       WHERE user_id = $1 AND bank_id = $2 AND LOWER(COALESCE(document_family, title)) = LOWER($3) AND status <> 'failed'`,
-      [auth.user.id, data.bankId, familyName]
+       WHERE user_id = $1 AND bank_id = $2
+         AND COALESCE(branch_id::text, '') = COALESCE($3::text, '')
+         AND LOWER(COALESCE(document_family, title)) = LOWER($4)
+         AND status <> 'failed'`,
+      [auth.orgOwnerId, data.bankId, resolvedBranchId, familyName]
     );
     const existingMaxVersion = Number(familyRes.rows[0]?.max_ver || 0);
     const resolvedVersionNumber =
       data.versionNumber ?? (existingMaxVersion > 0 ? existingMaxVersion + 1 : 1);
 
-    // IMPORTANT: Never overwrite or delete older editions!
-    // If the new version is marked 'latest' (and >= existing versions), automatically archive older editions in the same family.
     let resolvedLifecycle: "latest" | "archived" | "draft" = data.lifecycleStatus;
     if (resolvedLifecycle === "latest" && existingMaxVersion > 0) {
       if (resolvedVersionNumber >= existingMaxVersion) {
@@ -308,39 +375,39 @@ export async function POST(req: NextRequest) {
            SET lifecycle_status = 'archived', updated_at = NOW()
            WHERE user_id = $1
              AND bank_id = $2
-             AND LOWER(COALESCE(document_family, title)) = LOWER($3)
+             AND COALESCE(branch_id::text, '') = COALESCE($3::text, '')
+             AND LOWER(COALESCE(document_family, title)) = LOWER($4)
              AND lifecycle_status = 'latest'`,
-          [auth.user.id, data.bankId, familyName]
+          [auth.orgOwnerId, data.bankId, resolvedBranchId, familyName]
         );
       } else {
-        // Uploading an older historical edition (e.g., 1st Edition after 2nd Edition already exists) -> archive it automatically!
         resolvedLifecycle = "archived";
       }
     }
 
-    const created = await query<{
-      id: string;
-      created_at: Date;
-      updated_at: Date;
-    }>(
+    const created = await query<{ id: string; created_at: Date; updated_at: Date }>(
       `INSERT INTO botbuddy_documents (
-        user_id, bank_id, title, original_filename, document_family,
+        user_id, bank_id, branch_id, visibility_scope, source_format,
+        title, original_filename, document_family,
         edition, version_number, edition_year, publication_date,
         lifecycle_status, category, document_type, is_approved,
         file_hash, file_size_bytes, mime_type, storage_key, storage_provider,
         page_count, status
       )
       VALUES (
-        $1, $2, $3, $4, $5,
-        $6, $7, $8, $9::date,
-        $10, $11, $12, $13,
-        $14, $15, 'application/pdf', $16, 'vercel_blob',
-        $17, 'processing'
+        $1, $2, $3, $4, 'pdf',
+        $5, $6, $7,
+        $8, $9, $10, $11::date,
+        $12, $13, $14, $15,
+        $16, $17, 'application/pdf', $18, 'vercel_blob',
+        $19, 'processing'
       )
       RETURNING id, created_at, updated_at`,
       [
-        auth.user.id,
+        auth.orgOwnerId,
         data.bankId,
+        resolvedBranchId,
+        visibilityScope,
         data.title,
         data.originalFilename,
         familyName,
@@ -364,8 +431,48 @@ export async function POST(req: NextRequest) {
       `INSERT INTO botbuddy_document_processing_jobs
         (user_id, bank_id, document_id, status, total_pages, processed_pages, started_at)
        VALUES ($1, $2, $3, 'running', $4, 0, NOW())`,
-      [auth.user.id, data.bankId, docId, data.pageCount]
+      [auth.orgOwnerId, data.bankId, docId, data.pageCount]
     );
+
+    if (data.packageId) {
+      const role = data.docRole || inferDocRole(data.category);
+      await query(
+        `INSERT INTO botbuddy_package_documents (package_id, document_id, doc_role)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (package_id, document_id, doc_role) DO NOTHING`,
+        [data.packageId, docId, role]
+      );
+      if (role === "manual") {
+        await query(
+          `UPDATE botbuddy_document_packages
+           SET manual_document_id = $1, updated_at = NOW()
+           WHERE id = $2 AND user_id = $3`,
+          [docId, data.packageId, auth.orgOwnerId]
+        );
+      } else {
+        await query(
+          "UPDATE botbuddy_document_packages SET updated_at = NOW() WHERE id = $1",
+          [data.packageId]
+        );
+      }
+    }
+
+    await logAuditEvent({
+      actor: auth.user,
+      branchId: resolvedBranchId,
+      action: "document_upload",
+      targetType: "document",
+      targetId: docId,
+      summary: `Initialized PDF upload "${data.title}" (${data.edition}, ${data.pageCount} pages, ${data.category}).`,
+      metadata: {
+        bankName: bankCheck.rows[0].name,
+        category: data.category,
+        visibilityScope,
+        packageId: data.packageId || null,
+        pageCount: data.pageCount,
+      },
+      ipAddress: getRequestIp(req),
+    });
 
     return NextResponse.json(
       {
@@ -373,6 +480,9 @@ export async function POST(req: NextRequest) {
           id: docId,
           bankId: data.bankId,
           bankName: bankCheck.rows[0].name,
+          branchId: resolvedBranchId,
+          visibilityScope,
+          sourceFormat: "pdf",
           title: data.title,
           originalFilename: data.originalFilename,
           documentFamily: familyName,

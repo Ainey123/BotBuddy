@@ -1,9 +1,8 @@
 import { put } from "@vercel/blob";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAuth } from "@/lib/auth";
+import { requireSuperAdmin } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { requireOwnerForMutation } from "@/lib/owner-guard";
 
 export const maxDuration = 60;
 
@@ -51,10 +50,8 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAuth();
+  const auth = await requireSuperAdmin(req);
   if (auth.error) return auth.error;
-  const ownerDeny = await requireOwnerForMutation(req, auth.user);
-  if (ownerDeny) return ownerDeny;
   const { id: documentId } = await context.params;
 
   try {
@@ -69,7 +66,7 @@ export async function POST(
 
     const docRes = await query<{ id: string; bank_id: string }>(
       "SELECT id, bank_id FROM botbuddy_documents WHERE id = $1 AND user_id = $2",
-      [documentId, auth.user.id]
+      [documentId, auth.orgOwnerId]
     );
     if (docRes.rows.length === 0) {
       return NextResponse.json({ error: "Document not found." }, { status: 404 });
@@ -83,7 +80,7 @@ export async function POST(
         const thumb = decodeDataUrl(item.thumbnailDataUrl);
         const full = decodeDataUrl(item.previewDataUrl);
 
-        const basePath = `botbuddy/${auth.user.id}/${bankId}/${documentId}/pages/p-${String(
+        const basePath = `botbuddy/${auth.orgOwnerId}/${bankId}/${documentId}/pages/p-${String(
           item.pageNumber
         ).padStart(4, "0")}`;
 
@@ -122,7 +119,7 @@ export async function POST(
             item.visualRegions ? JSON.stringify(item.visualRegions) : null,
             documentId,
             item.pageNumber,
-            auth.user.id,
+            auth.orgOwnerId,
           ]
         );
         updatedPages.push(item.pageNumber);
@@ -132,7 +129,7 @@ export async function POST(
     // Bump document updated_at so RAG caches pick up newly available page preview URLs
     await query(
       "UPDATE botbuddy_documents SET updated_at = NOW() WHERE id = $1 AND user_id = $2",
-      [documentId, auth.user.id]
+      [documentId, auth.orgOwnerId]
     );
 
     return NextResponse.json({
